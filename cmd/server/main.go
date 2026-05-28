@@ -16,9 +16,12 @@ import (
 	"github.com/baixuejie/image-2/internal/metrics"
 	"github.com/baixuejie/image-2/internal/queue"
 	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/storage/localfile"
 	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
 	"github.com/baixuejie/image-2/internal/storage/redisx"
 	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+	"github.com/baixuejie/image-2/internal/worker"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -53,9 +56,13 @@ func main() {
 
 	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
 	taskRepo := mysqlrepo.NewTaskRepo(db)
+	fileRepo := mysqlrepo.NewFileRepo(db)
 	limiter := ratelimit.New(rdb)
 	producer := queue.NewProducer(rdb, "image:queue")
 	svc := task.NewService(taskRepo, producer)
+	store := localfile.New(cfg.Storage.Local.BaseDir)
+	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
+	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
 
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg)
@@ -66,6 +73,8 @@ func main() {
 		APIKeys:     apiKeyRepo,
 		RateLimiter: limiter,
 		TaskService: svc,
+		Files:       fileRepo,
+		LocalFiles:  store,
 	})
 
 	srv := &http.Server{
@@ -74,6 +83,20 @@ func main() {
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
 	}
+
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
+		return queue.NewConsumer(rdb, "image:queue", "workers")
+	}, func(ctx context.Context, taskID string) error {
+		return processor.Process(ctx, task.TaskID(taskID))
+	})
+	go func() {
+		logger.Info("worker pool starting", zap.Int("size", cfg.Worker.PoolSize))
+		if err := pool.Start(poolCtx); err != nil {
+			logger.Error("worker pool exited", zap.Error(err))
+		}
+	}()
 
 	go func() {
 		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))
@@ -86,6 +109,8 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	logger.Info("shutting down")
+
+	poolCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

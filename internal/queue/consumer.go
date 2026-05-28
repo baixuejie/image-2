@@ -19,8 +19,6 @@ func NewConsumer(rdb *redis.Client, stream, group string) *Consumer {
 	return &Consumer{rdb: rdb, stream: stream, group: group}
 }
 
-type Handler func(ctx context.Context, taskID string) error
-
 func (c *Consumer) EnsureGroup(ctx context.Context) error {
 	if err := c.rdb.XGroupCreateMkStream(ctx, c.stream, c.group, "$").Err(); err != nil {
 		if strings.Contains(err.Error(), "BUSYGROUP") {
@@ -31,7 +29,7 @@ func (c *Consumer) EnsureGroup(ctx context.Context) error {
 	return nil
 }
 
-func (c *Consumer) Run(ctx context.Context, consumerName string, handler Handler) error {
+func (c *Consumer) Run(ctx context.Context, consumerName string, handler func(ctx context.Context, taskID string) error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
