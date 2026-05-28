@@ -3279,7 +3279,2189 @@ git tag -a phase-2-create -m "Phase 2: auth + ratelimit + task creation"
 2. End-to-end: create a task, wait for the pipeline to finish, GET `/v1/tasks/{id}` → success with `data[].url`, GET that url → image bytes
 3. `git tag -a phase-3-worker -m "Phase 3: worker + upstream + files"`
 
-<<PHASE3_TASKS_PLACEHOLDER>>
+### Task 3.1: Task repo state transitions
+
+**Files:**
+- Modify: `internal/storage/mysql/task_repo.go`
+- Modify: `internal/storage/mysql/task_repo_test.go`
+
+- [ ] **Step 1: Append the failing test to `task_repo_test.go`**
+
+```go
+func TestTaskRepo_StateTransitions(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(
+		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
+		 VALUES ('h-state-test','t',60,5,1,NOW()) ON DUPLICATE KEY UPDATE name=VALUES(name)`,
+	); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+	var apiKeyID int64
+	if err := db.QueryRow(`SELECT id FROM api_keys WHERE key_hash='h-state-test'`).Scan(&apiKeyID); err != nil {
+		t.Fatalf("read seed key id: %v", err)
+	}
+
+	repo := NewTaskRepo(db)
+	id := task.NewTaskID()
+	body, _ := json.Marshal(map[string]string{"prompt": "hi"})
+	tk := &task.Task{
+		ID: id, APIKeyID: apiKeyID, Status: task.StatusPending, Type: task.TypeGeneration,
+		RequestPayload: body, CreatedAt: time.Now(),
+	}
+	if err := repo.Insert(context.Background(), tk); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM image_tasks WHERE task_id = ?`, id) })
+
+	startedAt := time.Now().Truncate(time.Second)
+	if err := repo.UpdateRunning(context.Background(), id, startedAt); err != nil {
+		t.Fatalf("running: %v", err)
+	}
+	var status string
+	var startedScan sql.NullTime
+	if err := db.QueryRow(`SELECT status, started_at FROM image_tasks WHERE task_id=?`, id).Scan(&status, &startedScan); err != nil {
+		t.Fatalf("scan running: %v", err)
+	}
+	if status != "running" || !startedScan.Valid {
+		t.Fatalf("running mismatch: status=%s started=%v", status, startedScan)
+	}
+
+	result := []byte(`{"created":1,"data":[{"url":"https://x/v1/files/img_y"}]}`)
+	finishedAt := startedAt.Add(2 * time.Second)
+	if err := repo.UpdateSuccess(context.Background(), id, result, finishedAt); err != nil {
+		t.Fatalf("success: %v", err)
+	}
+	var resPayload sql.RawBytes
+	var finishedScan sql.NullTime
+	if err := db.QueryRow(`SELECT status, result_payload, finished_at FROM image_tasks WHERE task_id=?`, id).Scan(&status, &resPayload, &finishedScan); err != nil {
+		t.Fatalf("scan success: %v", err)
+	}
+	if status != "success" || string(resPayload) == "" || !finishedScan.Valid {
+		t.Fatalf("success mismatch: status=%s payload=%s finished=%v", status, resPayload, finishedScan)
+	}
+
+	if err := repo.UpdateFailed(context.Background(), task.TaskID("img_missing"), []byte("{}"), finishedAt); !errors.Is(err, ErrTaskNotFound) {
+		t.Errorf("expected ErrTaskNotFound, got %v", err)
+	}
+}
+```
+
+The test imports `database/sql`; ensure the existing file's imports include it (the existing test already imports `errors`, `os`, `testing`, `time`, `encoding/json`, `context`, and `task`). Add `"database/sql"` to the import block.
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `IMAGE2_TEST_MYSQL_DSN=$DSN go test ./internal/storage/mysql/... -run TestTaskRepo_StateTransitions`
+Expected: FAIL — `UpdateRunning` / `UpdateSuccess` / `UpdateFailed` undefined.
+
+- [ ] **Step 3: Replace `internal/storage/mysql/task_repo.go` body with**
+
+```go
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+var ErrTaskNotFound = fmt.Errorf("mysql: %w", task.ErrNotFound)
+
+type TaskRepo struct {
+	db *sql.DB
+}
+
+func NewTaskRepo(db *sql.DB) *TaskRepo { return &TaskRepo{db: db} }
+
+const insertTaskSQL = `
+INSERT INTO image_tasks
+  (task_id, api_key_id, status, task_type, request_payload, callback_url, callback_secret, created_at, retry_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+
+func (r *TaskRepo) Insert(ctx context.Context, t *task.Task) error {
+	var cu, cs sql.NullString
+	if t.CallbackURL != "" {
+		cu = sql.NullString{String: t.CallbackURL, Valid: true}
+	}
+	if t.CallbackSecret != "" {
+		cs = sql.NullString{String: t.CallbackSecret, Valid: true}
+	}
+	_, err := r.db.ExecContext(ctx, insertTaskSQL,
+		string(t.ID), t.APIKeyID, string(t.Status), string(t.Type),
+		t.RequestPayload, cu, cs, t.CreatedAt,
+	)
+	return err
+}
+
+const selectTaskSQL = `
+SELECT task_id, api_key_id, status, task_type, request_payload,
+       IFNULL(callback_url, ''), IFNULL(callback_secret, ''),
+       result_payload, error_payload,
+       created_at, started_at, finished_at, retry_count
+FROM image_tasks WHERE task_id = ?`
+
+func (r *TaskRepo) GetByID(ctx context.Context, id task.TaskID) (*task.Task, error) {
+	var (
+		t                      task.Task
+		idStr, status, typeStr string
+		result, errPayload     sql.RawBytes
+		startedAt, finishedAt  sql.NullTime
+	)
+	err := r.db.QueryRowContext(ctx, selectTaskSQL, string(id)).Scan(
+		&idStr, &t.APIKeyID, &status, &typeStr, &t.RequestPayload,
+		&t.CallbackURL, &t.CallbackSecret, &result, &errPayload,
+		&t.CreatedAt, &startedAt, &finishedAt, &t.RetryCount,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.ID = task.TaskID(idStr)
+	t.Status = task.Status(status)
+	t.Type = task.TaskType(typeStr)
+	if len(result) > 0 {
+		t.ResultPayload = append([]byte(nil), result...)
+	}
+	if len(errPayload) > 0 {
+		t.ErrorPayload = append([]byte(nil), errPayload...)
+	}
+	if startedAt.Valid {
+		t.StartedAt = &startedAt.Time
+	}
+	if finishedAt.Valid {
+		t.FinishedAt = &finishedAt.Time
+	}
+	return &t, nil
+}
+
+const (
+	updateRunningSQL = `UPDATE image_tasks
+		SET status = 'running', started_at = ?
+		WHERE task_id = ?`
+	updateSuccessSQL = `UPDATE image_tasks
+		SET status = 'success', result_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+	updateFailedSQL = `UPDATE image_tasks
+		SET status = 'failed', error_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+)
+
+func (r *TaskRepo) UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateRunningSQL, startedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateSuccessSQL, resultJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateFailedSQL, errorJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `IMAGE2_TEST_MYSQL_DSN=$DSN go test ./internal/storage/mysql/... -count=1 -v`
+Expected: PASS (skips when DSN unset).
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/storage/mysql/task_repo.go internal/storage/mysql/task_repo_test.go
+git commit -m "feat(mysql): task state transition methods (running/success/failed)"
+```
+
+---
+
+### Task 3.2: File repo + ErrFileNotFound sentinel
+
+**Files:**
+- Modify: `internal/task/model.go`
+- Create: `internal/storage/mysql/file_repo.go`
+- Create: `internal/storage/mysql/file_repo_test.go`
+
+- [ ] **Step 1: Add the domain-level sentinel to `internal/task/model.go`**
+
+Append to the `var (...)` block (or as a sibling `var` declaration after `ErrNotFound`):
+
+```go
+var ErrFileNotFound = errors.New("file not found")
+```
+
+- [ ] **Step 2: Write the failing test `internal/storage/mysql/file_repo_test.go`**
+
+```go
+package mysql
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+func TestFileRepo_InsertAndGet(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	repo := NewFileRepo(db)
+	id := task.NewFileID()
+	taskID := task.NewTaskID()
+	f := &File{
+		FileID:      id,
+		TaskID:      taskID,
+		IndexInTask: 0,
+		LocalPath:   "/data/images/2026/05/29/" + string(id) + ".png",
+		MimeType:    "image/png",
+		SizeBytes:   1234,
+		CreatedAt:   time.Now(),
+	}
+	if err := repo.Insert(context.Background(), f); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM image_files WHERE file_id = ?`, string(id)) })
+
+	got, err := repo.GetByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.FileID != id || got.TaskID != taskID || got.LocalPath != f.LocalPath ||
+		got.MimeType != "image/png" || got.SizeBytes != 1234 {
+		t.Errorf("mismatch: %+v", got)
+	}
+
+	if _, err := repo.GetByID(context.Background(), task.FileID("img_missing_file")); !errors.Is(err, ErrFileNotFound) {
+		t.Errorf("err = %v want ErrFileNotFound", err)
+	}
+	if _, err := repo.GetByID(context.Background(), task.FileID("img_missing_file")); !errors.Is(err, task.ErrFileNotFound) {
+		t.Errorf("sentinel must wrap task.ErrFileNotFound, got %v", err)
+	}
+}
+```
+
+- [ ] **Step 3: Run to verify red**
+
+Run: `IMAGE2_TEST_MYSQL_DSN=$DSN go test ./internal/storage/mysql/... -run TestFileRepo`
+Expected: FAIL — `FileRepo` / `File` / `ErrFileNotFound` undefined.
+
+- [ ] **Step 4: Implement `internal/storage/mysql/file_repo.go`**
+
+```go
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+var ErrFileNotFound = fmt.Errorf("mysql: %w", task.ErrFileNotFound)
+
+type File struct {
+	FileID      task.FileID
+	TaskID      task.TaskID
+	IndexInTask int
+	LocalPath   string
+	MimeType    string
+	SizeBytes   int64
+	CreatedAt   time.Time
+}
+
+type FileRepo struct {
+	db *sql.DB
+}
+
+func NewFileRepo(db *sql.DB) *FileRepo { return &FileRepo{db: db} }
+
+const insertFileSQL = `
+INSERT INTO image_files
+  (file_id, task_id, index_in_task, local_path, mime_type, size_bytes, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`
+
+func (r *FileRepo) Insert(ctx context.Context, f *File) error {
+	_, err := r.db.ExecContext(ctx, insertFileSQL,
+		string(f.FileID), string(f.TaskID), f.IndexInTask,
+		f.LocalPath, f.MimeType, f.SizeBytes, f.CreatedAt,
+	)
+	return err
+}
+
+const selectFileSQL = `
+SELECT file_id, task_id, index_in_task, local_path, mime_type, size_bytes, created_at
+FROM image_files WHERE file_id = ?`
+
+func (r *FileRepo) GetByID(ctx context.Context, id task.FileID) (*File, error) {
+	var (
+		f                          File
+		fileID, taskID             string
+		indexInTask                int
+		localPath, mimeType        string
+		sizeBytes                  int64
+		createdAt                  time.Time
+	)
+	err := r.db.QueryRowContext(ctx, selectFileSQL, string(id)).Scan(
+		&fileID, &taskID, &indexInTask, &localPath, &mimeType, &sizeBytes, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrFileNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.FileID = task.FileID(fileID)
+	f.TaskID = task.TaskID(taskID)
+	f.IndexInTask = indexInTask
+	f.LocalPath = localPath
+	f.MimeType = mimeType
+	f.SizeBytes = sizeBytes
+	f.CreatedAt = createdAt
+	return &f, nil
+}
+```
+
+- [ ] **Step 5: Run tests**
+
+Run: `IMAGE2_TEST_MYSQL_DSN=$DSN go test ./internal/storage/mysql/... -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+```sh
+git add internal/task/model.go internal/storage/mysql/file_repo.go internal/storage/mysql/file_repo_test.go
+git commit -m "feat(mysql): file repo + task.ErrFileNotFound sentinel"
+```
+
+---
+
+### Task 3.3: Local file store
+
+**Files:**
+- Create: `internal/storage/localfile/store.go`
+- Create: `internal/storage/localfile/store_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+```go
+package localfile
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+func TestStore_RoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	id := task.FileID("img_xyz")
+	content := []byte("PNGDATA-binary-bytes")
+	path, size, err := s.Save(context.Background(), id, "png", bytes.NewReader(content))
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if size != int64(len(content)) {
+		t.Errorf("size = %d want %d", size, len(content))
+	}
+	if !strings.HasPrefix(path, dir) {
+		t.Errorf("path %q must be under base %q", path, dir)
+	}
+	if !strings.HasSuffix(path, string(os.PathSeparator)+string(id)+".png") {
+		t.Errorf("path %q must end with file_id.ext", path)
+	}
+
+	rc, err := s.Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Errorf("content mismatch: %q", got)
+	}
+}
+
+func TestStore_OpenRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+
+	// Place a sibling file outside the base dir.
+	outside := filepath.Join(filepath.Dir(dir), "outside.txt")
+	if err := os.WriteFile(outside, []byte("nope"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	defer os.Remove(outside)
+
+	traversal := filepath.Join(dir, "..", "outside.txt")
+	if _, err := s.Open(traversal); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("err = %v want ErrInvalidPath", err)
+	}
+}
+
+func TestStore_OpenRejectsAbsoluteOutside(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	if _, err := s.Open("/etc/passwd"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("err = %v want ErrInvalidPath", err)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/storage/localfile/...`
+Expected: FAIL — package missing.
+
+- [ ] **Step 3: Implement `internal/storage/localfile/store.go`**
+
+```go
+package localfile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+var ErrInvalidPath = errors.New("localfile: path escapes base directory")
+
+type Store struct {
+	baseDir string
+	now     func() time.Time
+}
+
+func New(baseDir string) *Store {
+	return &Store{baseDir: baseDir, now: func() time.Time { return time.Now().UTC() }}
+}
+
+func (s *Store) Save(ctx context.Context, fileID task.FileID, ext string, content io.Reader) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	t := s.now()
+	dir := filepath.Join(s.baseDir,
+		fmt.Sprintf("%04d", t.Year()),
+		fmt.Sprintf("%02d", int(t.Month())),
+		fmt.Sprintf("%02d", t.Day()),
+	)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", 0, fmt.Errorf("mkdir: %w", err)
+	}
+	path := filepath.Join(dir, string(fileID)+"."+strings.TrimPrefix(ext, "."))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", 0, fmt.Errorf("open: %w", err)
+	}
+	defer f.Close()
+	n, err := io.Copy(f, content)
+	if err != nil {
+		return "", 0, fmt.Errorf("write: %w", err)
+	}
+	return path, n, nil
+}
+
+func (s *Store) Open(path string) (io.ReadCloser, error) {
+	cleaned := filepath.Clean(path)
+	base := filepath.Clean(s.baseDir)
+	rel, err := filepath.Rel(base, cleaned)
+	if err != nil {
+		return nil, ErrInvalidPath
+	}
+	if rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, ".."+string(os.PathSeparator)) {
+		return nil, ErrInvalidPath
+	}
+	if filepath.IsAbs(rel) {
+		return nil, ErrInvalidPath
+	}
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/storage/localfile/... -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/storage/localfile/store.go internal/storage/localfile/store_test.go
+git commit -m "feat(localfile): date-partitioned file store with traversal guard"
+```
+
+---
+
+### Task 3.4: Upstream client
+
+**Files:**
+- Create: `internal/upstream/client.go`
+- Create: `internal/upstream/client_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+```go
+package upstream
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestClient_Generate_OK(t *testing.T) {
+	want := []byte("PNGBYTES-1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer up-key" {
+			t.Errorf("missing auth header, got %q", r.Header.Get("Authorization"))
+		}
+		var body GenerateRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Prompt != "hi" || body.N != 1 {
+			t.Errorf("unexpected body: %+v", body)
+		}
+		resp := map[string]any{
+			"created": 1748428800,
+			"data": []map[string]string{
+				{"b64_json": base64.StdEncoding.EncodeToString(want)},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "up-key", 5*time.Second)
+	got, err := c.Generate(context.Background(), GenerateRequest{
+		Model: "gpt-image-2", Prompt: "hi", N: 1, Size: "1024x1024",
+	})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if got.Created != 1748428800 || len(got.Images) != 1 || string(got.Images[0]) != string(want) {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
+func TestClient_Generate_4xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k", time.Second)
+	_, err := c.Generate(context.Background(), GenerateRequest{Prompt: "x", N: 1})
+	if !errors.Is(err, Err4xx) {
+		t.Fatalf("err = %v want Err4xx", err)
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != 400 {
+		t.Fatalf("expected HTTPError 400, got %v", err)
+	}
+}
+
+func TestClient_Generate_5xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k", time.Second)
+	_, err := c.Generate(context.Background(), GenerateRequest{Prompt: "x", N: 1})
+	if !errors.Is(err, Err5xx) {
+		t.Fatalf("err = %v want Err5xx", err)
+	}
+}
+
+func TestClient_Generate_Timeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k", 100*time.Millisecond)
+	_, err := c.Generate(context.Background(), GenerateRequest{Prompt: "x", N: 1})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("err = %v want ErrTimeout", err)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/upstream/...`
+Expected: FAIL — package missing.
+
+- [ ] **Step 3: Implement `internal/upstream/client.go`**
+
+```go
+package upstream
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+var (
+	Err4xx     = errors.New("upstream: 4xx response")
+	Err5xx     = errors.New("upstream: 5xx response")
+	ErrTimeout = errors.New("upstream: timeout")
+)
+
+type HTTPError struct {
+	StatusCode int
+	Body       []byte
+	Wrapped    error
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("upstream http %d: %s", e.StatusCode, truncate(e.Body))
+}
+
+func (e *HTTPError) Unwrap() error { return e.Wrapped }
+
+func truncate(b []byte) string {
+	if len(b) > 200 {
+		return string(b[:200]) + "..."
+	}
+	return string(b)
+}
+
+type Client struct {
+	baseURL string
+	apiKey  string
+	hc      *http.Client
+}
+
+func New(baseURL, apiKey string, timeout time.Duration) *Client {
+	return &Client{
+		baseURL: baseURL,
+		apiKey:  apiKey,
+		hc:      &http.Client{Timeout: timeout},
+	}
+}
+
+type GenerateRequest struct {
+	Model        string `json:"model"`
+	Prompt       string `json:"prompt"`
+	N            int    `json:"n"`
+	Size         string `json:"size,omitempty"`
+	Quality      string `json:"quality,omitempty"`
+	Background   string `json:"background,omitempty"`
+	OutputFormat string `json:"output_format,omitempty"`
+}
+
+type GenerateResponse struct {
+	Created int64
+	Images  [][]byte
+}
+
+type wireResponse struct {
+	Created int64 `json:"created"`
+	Data    []struct {
+		B64JSON string `json:"b64_json"`
+	} `json:"data"`
+}
+
+func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal: %w", err)
+	}
+	endpoint, err := url.JoinPath(c.baseURL, "/v1/images/generations")
+	if err != nil {
+		return nil, fmt.Errorf("join url: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.hc.Do(httpReq)
+	if err != nil {
+		if isTimeout(err) {
+			return nil, fmt.Errorf("%w: %s", ErrTimeout, err.Error())
+		}
+		return nil, fmt.Errorf("upstream do: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(resp.Body)
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return decode(raw, resp.StatusCode)
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: raw, Wrapped: Err4xx}
+	default:
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: raw, Wrapped: Err5xx}
+	}
+}
+
+func decode(raw []byte, status int) (*GenerateResponse, error) {
+	var wire wireResponse
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, &HTTPError{StatusCode: status, Body: raw, Wrapped: fmt.Errorf("decode upstream: %w", err)}
+	}
+	out := &GenerateResponse{Created: wire.Created}
+	for i, item := range wire.Data {
+		decoded, err := base64.StdEncoding.DecodeString(item.B64JSON)
+		if err != nil {
+			return nil, fmt.Errorf("decode b64 #%d: %w", i, err)
+		}
+		out.Images = append(out.Images, decoded)
+	}
+	return out, nil
+}
+
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	type timeoutErr interface{ Timeout() bool }
+	var te timeoutErr
+	if errors.As(err, &te) && te.Timeout() {
+		return true
+	}
+	return false
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/upstream/... -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/upstream/client.go internal/upstream/client_test.go
+git commit -m "feat(upstream): gpt-image-2 client with typed 4xx/5xx/timeout errors"
+```
+
+---
+
+### Task 3.5: Processor
+
+**Files:**
+- Create: `internal/worker/processor.go`
+- Create: `internal/worker/processor_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+```go
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+)
+
+type fakeTaskRepo struct {
+	get      *task.Task
+	getErr   error
+	running  task.TaskID
+	success  task.TaskID
+	failed   task.TaskID
+	resultJS []byte
+	errorJS  []byte
+}
+
+func (f *fakeTaskRepo) GetByID(_ context.Context, _ task.TaskID) (*task.Task, error) {
+	return f.get, f.getErr
+}
+func (f *fakeTaskRepo) UpdateRunning(_ context.Context, id task.TaskID, _ time.Time) error {
+	f.running = id
+	return nil
+}
+func (f *fakeTaskRepo) UpdateSuccess(_ context.Context, id task.TaskID, body []byte, _ time.Time) error {
+	f.success = id
+	f.resultJS = body
+	return nil
+}
+func (f *fakeTaskRepo) UpdateFailed(_ context.Context, id task.TaskID, body []byte, _ time.Time) error {
+	f.failed = id
+	f.errorJS = body
+	return nil
+}
+
+type fakeFileRepo struct {
+	inserted []*mysqlrepo.File
+}
+
+func (f *fakeFileRepo) Insert(_ context.Context, file *mysqlrepo.File) error {
+	f.inserted = append(f.inserted, file)
+	return nil
+}
+
+type fakeStore struct {
+	saved [][]byte
+}
+
+func (s *fakeStore) Save(_ context.Context, id task.FileID, ext string, content io.Reader) (string, int64, error) {
+	body, _ := io.ReadAll(content)
+	s.saved = append(s.saved, body)
+	return "/data/images/2026/05/29/" + string(id) + "." + ext, int64(len(body)), nil
+}
+
+type fakeUpstream struct {
+	resp     *upstream.GenerateResponse
+	err      error
+	errSeq   []error
+	calls    int
+}
+
+func (u *fakeUpstream) Generate(_ context.Context, _ upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+	u.calls++
+	if len(u.errSeq) > 0 {
+		e := u.errSeq[0]
+		u.errSeq = u.errSeq[1:]
+		if e != nil {
+			return nil, e
+		}
+	} else if u.err != nil {
+		return nil, u.err
+	}
+	return u.resp, nil
+}
+
+type fakeClock struct {
+	now    time.Time
+	slept  []time.Duration
+}
+
+func (c *fakeClock) Now() time.Time { return c.now }
+func (c *fakeClock) Sleep(d time.Duration) {
+	c.slept = append(c.slept, d)
+	c.now = c.now.Add(d)
+}
+
+func newProcessor(t *testing.T, tr *fakeTaskRepo, fr *fakeFileRepo, st *fakeStore, up *fakeUpstream, clk *fakeClock) *Processor {
+	t.Helper()
+	return &Processor{
+		Tasks:         tr,
+		Files:         fr,
+		Store:         st,
+		Upstream:      up,
+		Clock:         clk,
+		FileURLPrefix: "https://h/v1/files",
+		MaxRetries:    2,
+		Backoffs:      []time.Duration{5 * time.Second, 30 * time.Second},
+	}
+}
+
+func TestProcessor_Success(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 2, "size": "1024x1024"})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 42, Images: [][]byte{
+		bytes.Repeat([]byte{0x01}, 8),
+		bytes.Repeat([]byte{0x02}, 16),
+	}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if tr.running != tk.ID || tr.success != tk.ID {
+		t.Fatalf("transitions missing: running=%q success=%q", tr.running, tr.success)
+	}
+	if len(fr.inserted) != 2 || len(st.saved) != 2 {
+		t.Fatalf("expected 2 files, got files=%d saves=%d", len(fr.inserted), len(st.saved))
+	}
+	if !strings.Contains(string(tr.resultJS), `"created":42`) ||
+		!strings.Contains(string(tr.resultJS), `"https://h/v1/files/`) {
+		t.Fatalf("result payload missing fields: %s", tr.resultJS)
+	}
+}
+
+func TestProcessor_4xxNoRetry(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{err: wrap4xx()}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process should swallow 4xx: %v", err)
+	}
+	if up.calls != 1 {
+		t.Errorf("must not retry 4xx, calls=%d", up.calls)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed, got %+v", tr)
+	}
+	if !strings.Contains(string(tr.errorJS), `"upstream_error"`) {
+		t.Fatalf("error payload: %s", tr.errorJS)
+	}
+}
+
+func TestProcessor_5xxRetriesThenFails(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{errSeq: []error{wrap5xx(), wrap5xx(), wrap5xx()}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if up.calls != 3 {
+		t.Errorf("expected 1 attempt + 2 retries, got %d", up.calls)
+	}
+	if len(clk.slept) != 2 || clk.slept[0] != 5*time.Second || clk.slept[1] != 30*time.Second {
+		t.Errorf("backoff sequence: %v", clk.slept)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed")
+	}
+}
+
+func TestProcessor_GetByIDError(t *testing.T) {
+	tr := &fakeTaskRepo{getErr: errors.New("db down")}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, &fakeUpstream{}, clk)
+	if err := p.Process(context.Background(), "img_x"); err == nil {
+		t.Fatal("expected error from GetByID")
+	}
+}
+
+func wrap4xx() error {
+	return &upstream.HTTPError{StatusCode: 400, Body: []byte("bad"), Wrapped: upstream.Err4xx}
+}
+
+func wrap5xx() error {
+	return &upstream.HTTPError{StatusCode: 502, Body: []byte("oops"), Wrapped: upstream.Err5xx}
+}
+```
+
+Note: the test references the exported `Wrapped` field on `*upstream.HTTPError` defined in Task 3.4 — `errors.Is` then unwraps to `Err4xx` / `Err5xx` as expected.
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/worker/...`
+Expected: FAIL — `Processor` undefined.
+
+- [ ] **Step 3: Implement `internal/worker/processor.go`**
+
+```go
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+)
+
+type taskRepo interface {
+	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+	UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error
+	UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error
+	UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error
+}
+
+type fileRepo interface {
+	Insert(ctx context.Context, f *mysqlrepo.File) error
+}
+
+type localStore interface {
+	Save(ctx context.Context, fileID task.FileID, ext string, content io.Reader) (string, int64, error)
+}
+
+type upstreamClient interface {
+	Generate(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error)
+}
+
+type Clock interface {
+	Now() time.Time
+	Sleep(d time.Duration)
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time        { return time.Now() }
+func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
+
+type Processor struct {
+	Tasks         taskRepo
+	Files         fileRepo
+	Store         localStore
+	Upstream      upstreamClient
+	Clock         Clock
+	FileURLPrefix string
+	MaxRetries    int
+	Backoffs      []time.Duration
+}
+
+func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamClient, fileURLPrefix string) *Processor {
+	return &Processor{
+		Tasks:         tasks,
+		Files:         files,
+		Store:         store,
+		Upstream:      up,
+		Clock:         realClock{},
+		FileURLPrefix: fileURLPrefix,
+		MaxRetries:    2,
+		Backoffs:      []time.Duration{5 * time.Second, 30 * time.Second},
+	}
+}
+
+func (p *Processor) Process(ctx context.Context, id task.TaskID) error {
+	t, err := p.Tasks.GetByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("get task: %w", err)
+	}
+	if err := p.Tasks.UpdateRunning(ctx, t.ID, p.Clock.Now()); err != nil {
+		return fmt.Errorf("mark running: %w", err)
+	}
+
+	var req upstream.GenerateRequest
+	if err := json.Unmarshal(t.RequestPayload, &req); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"type": "invalid_request_error", "code": "invalid_request",
+				"message": "stored request payload is invalid: " + err.Error(),
+			},
+		})
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+
+	resp, err := p.callWithRetry(ctx, req)
+	if err != nil {
+		body := buildErrorPayload(err)
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+
+	data := make([]map[string]any, 0, len(resp.Images))
+	for i, img := range resp.Images {
+		fid := task.NewFileID()
+		ext := pickExt(req.OutputFormat)
+		path, size, err := p.Store.Save(ctx, fid, ext, bytesReader(img))
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to persist image: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		if err := p.Files.Insert(ctx, &mysqlrepo.File{
+			FileID:      fid,
+			TaskID:      t.ID,
+			IndexInTask: i,
+			LocalPath:   path,
+			MimeType:    mimeFor(ext),
+			SizeBytes:   size,
+			CreatedAt:   p.Clock.Now(),
+		}); err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to record file: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		data = append(data, map[string]any{"url": p.FileURLPrefix + "/" + string(fid)})
+	}
+
+	resultJSON, _ := json.Marshal(map[string]any{
+		"created": resp.Created,
+		"data":    data,
+	})
+	return p.Tasks.UpdateSuccess(ctx, t.ID, resultJSON, p.Clock.Now())
+}
+
+func (p *Processor) callWithRetry(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+	var lastErr error
+	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
+		resp, err := p.Upstream.Generate(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if errors.Is(err, upstream.Err4xx) {
+			return nil, err
+		}
+		if !errors.Is(err, upstream.Err5xx) && !errors.Is(err, upstream.ErrTimeout) {
+			return nil, err
+		}
+		if attempt >= p.MaxRetries {
+			break
+		}
+		wait := p.Backoffs[minInt(attempt, len(p.Backoffs)-1)]
+		p.Clock.Sleep(wait)
+	}
+	return nil, lastErr
+}
+
+func buildErrorPayload(err error) []byte {
+	typeStr := "server_error"
+	code := "upstream_error"
+	if errors.Is(err, upstream.Err4xx) {
+		typeStr = "invalid_request_error"
+	}
+	if errors.Is(err, upstream.ErrTimeout) {
+		code = "upstream_timeout"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    typeStr,
+			"code":    code,
+			"message": err.Error(),
+		},
+	})
+	return body
+}
+
+func pickExt(out string) string {
+	switch out {
+	case "jpeg", "jpg":
+		return "jpg"
+	case "webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func mimeFor(ext string) string {
+	switch ext {
+	case "jpg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+```
+
+- [ ] **Step 4: Add `bytesReader` helper `internal/worker/io.go`**
+
+```go
+package worker
+
+import (
+	"bytes"
+	"io"
+)
+
+func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
+```
+
+- [ ] **Step 5: Run tests**
+
+Run: `go test ./internal/worker/... -v`
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+```sh
+git add internal/upstream/client.go internal/worker/processor.go internal/worker/processor_test.go internal/worker/io.go
+git commit -m "feat(worker): processor with in-memory retry and result/error envelopes"
+```
+
+---
+
+### Task 3.6: Consumer + worker pool
+
+**Files:**
+- Create: `internal/queue/consumer.go`
+- Create: `internal/queue/consumer_test.go`
+- Create: `internal/worker/pool.go`
+- Create: `internal/worker/pool_test.go`
+
+- [ ] **Step 1: Write failing consumer test `internal/queue/consumer_test.go`**
+
+```go
+package queue
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestConsumer_RunDeliversAndAcks(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	c := NewConsumer(rdb, "image:queue", "workers")
+
+	if err := c.EnsureGroup(context.Background()); err != nil {
+		t.Fatalf("ensure group: %v", err)
+	}
+	// Calling EnsureGroup twice must be safe (BUSYGROUP swallowed).
+	if err := c.EnsureGroup(context.Background()); err != nil {
+		t.Fatalf("ensure group again: %v", err)
+	}
+
+	if _, err := rdb.XAdd(context.Background(), &redis.XAddArgs{
+		Stream: "image:queue",
+		Values: map[string]any{"task_id": "img_xyz"},
+	}).Result(); err != nil {
+		t.Fatalf("xadd: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	handler := func(_ context.Context, taskID string) error {
+		mu.Lock()
+		received = append(received, taskID)
+		mu.Unlock()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = c.Run(ctx, "worker-0", handler)
+		close(done)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]string(nil), received...)
+		mu.Unlock()
+		if len(got) == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("did not receive entry, got=%v", got)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
+
+	pending, err := rdb.XPending(context.Background(), "image:queue", "workers").Result()
+	if err != nil {
+		t.Fatalf("xpending: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Errorf("PEL should be empty, got count=%d", pending.Count)
+	}
+}
+```
+
+- [ ] **Step 2: Implement `internal/queue/consumer.go`**
+
+```go
+package queue
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type Consumer struct {
+	rdb    *redis.Client
+	stream string
+	group  string
+}
+
+func NewConsumer(rdb *redis.Client, stream, group string) *Consumer {
+	return &Consumer{rdb: rdb, stream: stream, group: group}
+}
+
+type Handler func(ctx context.Context, taskID string) error
+
+func (c *Consumer) EnsureGroup(ctx context.Context) error {
+	if err := c.rdb.XGroupCreateMkStream(ctx, c.stream, c.group, "$").Err(); err != nil {
+		if strings.Contains(err.Error(), "BUSYGROUP") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Consumer) Run(ctx context.Context, consumerName string, handler Handler) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		streams, err := c.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    c.group,
+			Consumer: consumerName,
+			Streams:  []string{c.stream, ">"},
+			Count:    1,
+			Block:    5 * time.Second,
+		}).Result()
+		if err != nil {
+			if errors.Is(err, redis.Nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				continue
+			}
+			// Avoid hot-spinning on persistent errors.
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(200 * time.Millisecond):
+				continue
+			}
+		}
+		for _, st := range streams {
+			for _, msg := range st.Messages {
+				taskID, _ := msg.Values["task_id"].(string)
+				_ = handler(ctx, taskID)
+				// Spec 6.3: in-memory retry already happened inside handler;
+				// always XACK so the entry leaves the PEL. Reaper handles
+				// crash-recovery via XAUTOCLAIM in Phase 4.
+				_ = c.rdb.XAck(ctx, c.stream, c.group, msg.ID).Err()
+			}
+		}
+	}
+}
+```
+
+- [ ] **Step 3: Write failing pool test `internal/worker/pool_test.go`**
+
+```go
+package worker
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type stubConsumer struct {
+	calls atomic.Int32
+	taskID string
+}
+
+func (s *stubConsumer) EnsureGroup(_ context.Context) error { return nil }
+func (s *stubConsumer) Run(ctx context.Context, name string, handler func(ctx context.Context, taskID string) error) error {
+	if s.calls.Add(1) == 1 {
+		_ = handler(ctx, s.taskID)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func TestPool_StartRunsAllWorkers(t *testing.T) {
+	stub := &stubConsumer{taskID: "img_abc"}
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	handler := func(_ context.Context, taskID string) error {
+		mu.Lock()
+		received = append(received, taskID)
+		mu.Unlock()
+		return nil
+	}
+
+	p := NewPool(3, func() Consumer { return stub }, handler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = p.Start(ctx)
+		close(done)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]string(nil), received...)
+		mu.Unlock()
+		if len(got) >= 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("no handler call, got=%v", got)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if int(stub.calls.Load()) != 3 {
+		t.Errorf("expected 3 worker Run() calls, got %d", stub.calls.Load())
+	}
+	cancel()
+	<-done
+}
+```
+
+- [ ] **Step 4: Implement `internal/worker/pool.go`**
+
+```go
+package worker
+
+import (
+	"context"
+	"fmt"
+	"sync"
+)
+
+type Consumer interface {
+	EnsureGroup(ctx context.Context) error
+	Run(ctx context.Context, consumerName string, handler func(ctx context.Context, taskID string) error) error
+}
+
+type Pool struct {
+	size       int
+	mkConsumer func() Consumer
+	handler    func(ctx context.Context, taskID string) error
+}
+
+func NewPool(size int, mkConsumer func() Consumer, handler func(ctx context.Context, taskID string) error) *Pool {
+	return &Pool{size: size, mkConsumer: mkConsumer, handler: handler}
+}
+
+func (p *Pool) Start(ctx context.Context) error {
+	if p.size <= 0 {
+		p.size = 1
+	}
+	// EnsureGroup once via a fresh consumer; subsequent BUSYGROUP errors are
+	// swallowed inside EnsureGroup itself.
+	if err := p.mkConsumer().EnsureGroup(ctx); err != nil {
+		return fmt.Errorf("ensure group: %w", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < p.size; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := p.mkConsumer()
+			_ = c.Run(ctx, fmt.Sprintf("worker-%d", i), p.handler)
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+```
+
+- [ ] **Step 5: Run tests**
+
+Run: `go test ./internal/queue/... ./internal/worker/... -v`
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+```sh
+git add internal/queue/consumer.go internal/queue/consumer_test.go internal/worker/pool.go internal/worker/pool_test.go
+git commit -m "feat(queue,worker): consumer group + N-goroutine worker pool"
+```
+
+---
+
+### Task 3.7: File handler
+
+**Files:**
+- Create: `internal/api/handler_file.go`
+- Create: `internal/api/handler_file_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+```go
+package api
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+type fileRepoStub struct {
+	out *mysqlrepo.File
+	err error
+}
+
+func (f *fileRepoStub) GetByID(_ context.Context, _ task.FileID) (*mysqlrepo.File, error) {
+	return f.out, f.err
+}
+
+type storeStub struct {
+	open func(path string) (io.ReadCloser, error)
+}
+
+func (s *storeStub) Open(path string) (io.ReadCloser, error) { return s.open(path) }
+
+func TestFileHandler_OK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "img.png")
+	if err := os.WriteFile(path, []byte("PNGDATA"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	repo := &fileRepoStub{out: &mysqlrepo.File{
+		FileID: "img_x", LocalPath: path, MimeType: "image/png", SizeBytes: 7, CreatedAt: time.Now(),
+	}}
+	store := &storeStub{open: func(p string) (io.ReadCloser, error) {
+		if p != path {
+			t.Errorf("path = %q want %q", p, path)
+		}
+		return os.Open(p)
+	}}
+	r := gin.New()
+	r.GET("/v1/files/:file_id", FileHandler(repo, store))
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/files/img_x", nil))
+	if w.Code != 200 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "PNGDATA" {
+		t.Fatalf("body=%q", w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "image/png" {
+		t.Errorf("ct=%q", ct)
+	}
+}
+
+func TestFileHandler_NotFound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &fileRepoStub{err: mysqlrepo.ErrFileNotFound}
+	store := &storeStub{open: func(string) (io.ReadCloser, error) { return nil, errors.New("unused") }}
+	r := gin.New()
+	r.GET("/v1/files/:file_id", FileHandler(repo, store))
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/files/img_missing", nil))
+	if w.Code != 404 {
+		t.Fatalf("code=%d", w.Code)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/api/... -run TestFileHandler`
+Expected: FAIL — `FileHandler` undefined.
+
+- [ ] **Step 3: Implement `internal/api/handler_file.go`**
+
+```go
+package api
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/apperr"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+type fileFinder interface {
+	GetByID(ctx context.Context, id task.FileID) (*mysqlrepo.File, error)
+}
+
+type fileOpener interface {
+	Open(path string) (io.ReadCloser, error)
+}
+
+func FileHandler(repo fileFinder, store fileOpener) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := task.FileID(c.Param("file_id"))
+		f, err := repo.GetByID(c.Request.Context(), id)
+		if errors.Is(err, mysqlrepo.ErrFileNotFound) {
+			renderErr(c, apperr.New(404, "not_found_error", "file_not_found", "File not found.", "file_id"))
+			return
+		}
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to load file.", ""))
+			return
+		}
+		rc, err := store.Open(f.LocalPath)
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to open file.", ""))
+			return
+		}
+		defer rc.Close()
+		c.DataFromReader(http.StatusOK, f.SizeBytes, f.MimeType, rc, nil)
+	}
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/api/... -run TestFileHandler -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/api/handler_file.go internal/api/handler_file_test.go
+git commit -m "feat(api): GET /v1/files/:file_id streams stored bytes"
+```
+
+---
+
+### Task 3.8: Replace stub envelope helpers
+
+**Files:**
+- Modify: `internal/api/handler_task.go`
+- Modify: `internal/api/handler_task_test.go`
+
+- [ ] **Step 1: Add the success/failed test cases to `handler_task_test.go`**
+
+Append (no need to remove the existing pending/notfound tests):
+
+```go
+func TestTaskHandler_Success(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	result := []byte(`{"created":1,"data":[{"url":"https://x/v1/files/img_y"}]}`)
+	svc := &queryStub{out: &task.Task{
+		ID:            "img_abc",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: result,
+	}}
+	r := gin.New()
+	r.GET("/v1/tasks/:task_id", TaskHandler(svc))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/tasks/img_abc", nil))
+	if w.Code != 200 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("json: %v body=%s", err, w.Body.String())
+	}
+	if got["task_id"] != "img_abc" || got["status"] != "success" {
+		t.Fatalf("envelope: %+v", got)
+	}
+	data, _ := got["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("data=%+v", got["data"])
+	}
+	first, _ := data[0].(map[string]any)
+	if first["url"] != "https://x/v1/files/img_y" {
+		t.Fatalf("data[0]=%+v", first)
+	}
+}
+
+func TestTaskHandler_Failed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	errBody := []byte(`{"error":{"type":"server_error","code":"upstream_timeout","message":"boom"}}`)
+	svc := &queryStub{out: &task.Task{
+		ID:           "img_abc",
+		Status:       task.StatusFailed,
+		CreatedAt:    time.Unix(1748428800, 0),
+		ErrorPayload: errBody,
+	}}
+	r := gin.New()
+	r.GET("/v1/tasks/:task_id", TaskHandler(svc))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/tasks/img_abc", nil))
+	if w.Code != 200 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("json: %v body=%s", err, w.Body.String())
+	}
+	if got["task_id"] != "img_abc" || got["status"] != "failed" {
+		t.Fatalf("envelope: %+v", got)
+	}
+	errObj, _ := got["error"].(map[string]any)
+	if errObj["code"] != "upstream_timeout" || errObj["type"] != "server_error" {
+		t.Fatalf("error obj: %+v", errObj)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/api/... -run TestTaskHandler`
+Expected: FAIL — current stubs return `data: []` instead of merging the stored payload.
+
+- [ ] **Step 3: Replace `internal/api/handler_task.go` body with**
+
+```go
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/apperr"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+func TaskHandler(svc TaskService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := task.TaskID(c.Param("task_id"))
+		t, err := svc.QueryTask(c.Request.Context(), id)
+		if errors.Is(err, mysqlrepo.ErrTaskNotFound) {
+			renderErr(c, apperr.New(404, "not_found_error", "task_not_found", "Task not found.", "task_id"))
+			return
+		}
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to load task.", ""))
+			return
+		}
+		if len(t.ResultPayload) > 0 {
+			c.Data(http.StatusOK, "application/json", buildResultBody(t))
+			return
+		}
+		if len(t.ErrorPayload) > 0 {
+			c.Data(http.StatusOK, "application/json", buildErrorBody(t))
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+	}
+}
+
+func buildResultBody(t *task.Task) []byte {
+	return wrapEnvelope(t, t.ResultPayload)
+}
+
+func buildErrorBody(t *task.Task) []byte {
+	return wrapEnvelope(t, t.ErrorPayload)
+}
+
+// wrapEnvelope merges the stored OpenAI-shape payload with the async envelope
+// fields (task_id, status, created). Top-level fields from the envelope take
+// precedence; everything else stored by the worker (data, usage, error, ...)
+// is preserved verbatim. If the payload is missing or invalid, fall back to a
+// minimal envelope with an empty data array.
+func wrapEnvelope(t *task.Task, payload []byte) []byte {
+	merged := map[string]any{}
+	if len(payload) > 0 {
+		_ = json.Unmarshal(payload, &merged)
+	}
+	merged["task_id"] = t.ID
+	merged["status"] = t.Status
+	merged["created"] = t.CreatedAt.Unix()
+	if _, ok := merged["data"]; !ok && len(t.ErrorPayload) == 0 {
+		merged["data"] = []any{}
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		fallback, _ := jsonMarshal(gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+		return fallback
+	}
+	return out
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/api/... -run TestTaskHandler -v`
+Expected: PASS (Pending/NotFound/Success/Failed all green).
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/api/handler_task.go internal/api/handler_task_test.go
+git commit -m "feat(api): merge stored payload into success/failed task envelope"
+```
+
+---
+
+### Task 3.9: Wire Phase 3 + verify + tag
+
+**Files:**
+- Modify: `internal/api/server.go`
+- Modify: `cmd/server/main.go`
+
+- [ ] **Step 1: Extend `Deps` and register the file route**
+
+Replace `internal/api/server.go` body with:
+
+```go
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// FileFinder and LocalFiles are exported aliases for the route-local
+// interfaces in handler_file.go so cmd/server can plug in concrete deps.
+type FileFinder interface {
+	GetByID(ctx context.Context, id task.FileID) (*mysqlrepo.File, error)
+}
+
+type LocalFiles interface {
+	Open(path string) (io.ReadCloser, error)
+}
+
+type Deps struct {
+	Registry    *prometheus.Registry
+	Metrics     *metrics.Metrics
+	APIKeys     APIKeyFinder
+	RateLimiter *ratelimit.Limiter
+	TaskService TaskService
+	Files       FileFinder
+	LocalFiles  LocalFiles
+}
+
+func NewServer(d Deps) http.Handler {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	r.GET("/metrics", gin.WrapH(metrics.Handler(d.Registry)))
+
+	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
+		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
+		v1.POST("/images/generations", GenerationHandler(d.TaskService))
+		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
+		if d.Files != nil && d.LocalFiles != nil {
+			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))
+		}
+	}
+
+	return r
+}
+```
+
+- [ ] **Step 2: Verify existing server tests still pass**
+
+Run: `go test ./internal/api/... -count=1 -v`
+Expected: PASS (older tests pass `Deps{Registry, Metrics}` only; new fields default to nil and the file route is gated off).
+
+- [ ] **Step 3: Wire deps in `cmd/server/main.go`**
+
+Replace its body with:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/api"
+	"github.com/baixuejie/image-2/internal/config"
+	applog "github.com/baixuejie/image-2/internal/log"
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/queue"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/storage/localfile"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/storage/redisx"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+	"github.com/baixuejie/image-2/internal/worker"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+)
+
+func main() {
+	cfgPath := flag.String("config", "configs/config.yaml", "path to config file")
+	flag.Parse()
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		stderr("load config: " + err.Error())
+		os.Exit(1)
+	}
+	logger, err := applog.New(cfg.Log.Level)
+	if err != nil {
+		stderr("init logger: " + err.Error())
+		os.Exit(1)
+	}
+	defer logger.Sync()
+
+	db, err := mysqlrepo.Open(cfg.MySQL.DSN, cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	if err != nil {
+		logger.Fatal("open mysql", zap.Error(err))
+	}
+	defer db.Close()
+
+	rdb, err := redisx.New(redisx.Config{Addr: cfg.Redis.Addr, Password: cfg.Redis.Password, DB: cfg.Redis.DB})
+	if err != nil {
+		logger.Fatal("open redis", zap.Error(err))
+	}
+	defer rdb.Close()
+
+	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
+	taskRepo := mysqlrepo.NewTaskRepo(db)
+	fileRepo := mysqlrepo.NewFileRepo(db)
+	limiter := ratelimit.New(rdb)
+	producer := queue.NewProducer(rdb, "image:queue")
+	svc := task.NewService(taskRepo, producer)
+	store := localfile.New(cfg.Storage.Local.BaseDir)
+	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
+	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
+
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+
+	handler := api.NewServer(api.Deps{
+		Registry:    reg,
+		Metrics:     m,
+		APIKeys:     apiKeyRepo,
+		RateLimiter: limiter,
+		TaskService: svc,
+		Files:       fileRepo,
+		LocalFiles:  store,
+	})
+
+	srv := &http.Server{
+		Addr:         cfg.Server.Addr,
+		Handler:      handler,
+		ReadTimeout:  cfg.Server.ReadTimeout,
+		WriteTimeout: cfg.Server.WriteTimeout,
+	}
+
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
+		return queue.NewConsumer(rdb, "image:queue", "workers")
+	}, func(ctx context.Context, taskID string) error {
+		return processor.Process(ctx, task.TaskID(taskID))
+	})
+	go func() {
+		logger.Info("worker pool starting", zap.Int("size", cfg.Worker.PoolSize))
+		if err := pool.Start(poolCtx); err != nil {
+			logger.Error("worker pool exited", zap.Error(err))
+		}
+	}()
+
+	go func() {
+		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatal("http server failed", zap.Error(err))
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	logger.Info("shutting down")
+
+	poolCancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error("server shutdown", zap.Error(err))
+	}
+}
+
+func stderr(s string) {
+	_, _ = os.Stderr.WriteString(s + "\n")
+}
+```
+
+- [ ] **Step 4: Build + vet**
+
+Run: `go build ./... && go vet ./...`
+Expected: exits 0.
+
+- [ ] **Step 5: Full test sweep (env-gated)**
+
+```sh
+docker compose -f deployments/docker-compose.yml up -d
+DSN='image2:image2pass@tcp(127.0.0.1:3306)/image2?parseTime=true&multiStatements=true'
+IMAGE2_TEST_MYSQL_DSN="$DSN" IMAGE2_TEST_REDIS_ADDR='127.0.0.1:6379' go test ./... -count=1
+```
+
+Without infra (cache-friendly):
+
+Run: `go test ./... -count=1`
+Expected: PASS (env-gated MySQL tests skip; everything else runs).
+
+Live end-to-end smoke (create task → poll → fetch image) is intentionally deferred until the upstream URL is reachable from the dev environment; note this in the verification log.
+
+- [ ] **Step 6: Commit + tag**
+
+```sh
+git add internal/api/server.go cmd/server/main.go
+git commit -m "feat(server): wire worker pool + file route for Phase 3"
+git tag -a phase-3-worker -m "Phase 3: worker + upstream + files"
+```
 
 ---
 
