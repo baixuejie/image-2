@@ -10,6 +10,7 @@ import (
 )
 
 var ErrNotFound = errors.New("task not found")
+var ErrFileNotFound = errors.New("file not found")
 
 type TaskID string
 type FileID string
