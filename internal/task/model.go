@@ -28,18 +28,18 @@ func (s Status) Valid() bool {
 	return false
 }
 
-type Type string
+type TaskType string
 
 const (
-	TypeGeneration Type = "generation"
-	TypeEdit       Type = "edit"
+	TypeGeneration TaskType = "generation"
+	TypeEdit       TaskType = "edit"
 )
 
 type Task struct {
 	ID             TaskID
 	APIKeyID       int64
 	Status         Status
-	Type           Type
+	Type           TaskType
 	RequestPayload []byte
 	CallbackURL    string
 	CallbackSecret string

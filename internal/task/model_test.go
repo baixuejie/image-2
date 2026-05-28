@@ -3,7 +3,6 @@ package task
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestNewTaskID_Format(t *testing.T) {
@@ -48,5 +47,4 @@ func TestTask_IsTerminal(t *testing.T) {
 			t.Errorf("status=%q got=%v want=%v", s, got, want)
 		}
 	}
-	_ = time.Now
 }
