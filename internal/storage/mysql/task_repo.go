@@ -4,11 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/baixuejie/image-2/internal/task"
 )
 
-var ErrTaskNotFound = errors.New("task not found")
+var ErrTaskNotFound = fmt.Errorf("mysql: %w", task.ErrNotFound)
 
 type TaskRepo struct {
 	db *sql.DB

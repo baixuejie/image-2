@@ -2,11 +2,14 @@ package task
 
 import (
 	"crypto/rand"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
 )
+
+var ErrNotFound = errors.New("task not found")
 
 type TaskID string
 type FileID string
