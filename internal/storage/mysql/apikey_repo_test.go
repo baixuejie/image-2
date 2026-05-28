@@ -1,0 +1,83 @@
+package mysql
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestAPIKeyRepo_FindByHash(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	plain := "sk-test-" + time.Now().Format("150405.000000")
+	sum := sha256.Sum256([]byte(plain))
+	hash := hex.EncodeToString(sum[:])
+
+	if _, err := db.Exec(
+		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
+		 VALUES (?, 'test', 60, 5, 1, NOW())`, hash); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM api_keys WHERE key_hash = ?`, hash) })
+
+	repo := NewAPIKeyRepo(db, 0) // 0 → no cache
+	got, err := repo.FindByHash(context.Background(), hash)
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if got.KeyHash != hash || got.Name != "test" || !got.Enabled {
+		t.Errorf("unexpected: %+v", got)
+	}
+
+	if _, err := repo.FindByHash(context.Background(), "missing"); err != ErrAPIKeyNotFound {
+		t.Errorf("err = %v want ErrAPIKeyNotFound", err)
+	}
+}
+
+func TestAPIKeyRepo_CacheHit(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	plain := "sk-cache-" + time.Now().Format("150405.000000")
+	sum := sha256.Sum256([]byte(plain))
+	hash := hex.EncodeToString(sum[:])
+	_, _ = db.Exec(
+		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
+		 VALUES (?, 'c', 60, 5, 1, NOW())`, hash)
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM api_keys WHERE key_hash = ?`, hash) })
+
+	repo := NewAPIKeyRepo(db, time.Minute)
+	if _, err := repo.FindByHash(context.Background(), hash); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	// Mutate row; cache must still see old name.
+	_, _ = db.Exec(`UPDATE api_keys SET name='changed' WHERE key_hash = ?`, hash)
+	got, err := repo.FindByHash(context.Background(), hash)
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if got.Name != "c" {
+		t.Errorf("expected cached 'c', got %q", got.Name)
+	}
+}
