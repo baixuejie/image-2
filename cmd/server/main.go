@@ -14,6 +14,11 @@ import (
 	"github.com/baixuejie/image-2/internal/config"
 	applog "github.com/baixuejie/image-2/internal/log"
 	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/queue"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/storage/redisx"
+	"github.com/baixuejie/image-2/internal/task"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -27,7 +32,6 @@ func main() {
 		stderr("load config: " + err.Error())
 		os.Exit(1)
 	}
-
 	logger, err := applog.New(cfg.Log.Level)
 	if err != nil {
 		stderr("init logger: " + err.Error())
@@ -35,10 +39,34 @@ func main() {
 	}
 	defer logger.Sync()
 
+	db, err := mysqlrepo.Open(cfg.MySQL.DSN, cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	if err != nil {
+		logger.Fatal("open mysql", zap.Error(err))
+	}
+	defer db.Close()
+
+	rdb, err := redisx.New(redisx.Config{Addr: cfg.Redis.Addr, Password: cfg.Redis.Password, DB: cfg.Redis.DB})
+	if err != nil {
+		logger.Fatal("open redis", zap.Error(err))
+	}
+	defer rdb.Close()
+
+	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
+	taskRepo := mysqlrepo.NewTaskRepo(db)
+	limiter := ratelimit.New(rdb)
+	producer := queue.NewProducer(rdb, "image:queue")
+	svc := task.NewService(taskRepo, producer)
+
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg)
 
-	handler := api.NewServer(api.Deps{Registry: reg, Metrics: m})
+	handler := api.NewServer(api.Deps{
+		Registry:    reg,
+		Metrics:     m,
+		APIKeys:     apiKeyRepo,
+		RateLimiter: limiter,
+		TaskService: svc,
+	})
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Addr,
