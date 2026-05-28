@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS image_files;
+DROP TABLE IF EXISTS image_tasks;
+DROP TABLE IF EXISTS api_keys;
