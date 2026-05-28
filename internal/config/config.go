@@ -1,0 +1,85 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/viper"
+)
+
+type Config struct {
+	Server   ServerConfig   `mapstructure:"server"`
+	MySQL    MySQLConfig    `mapstructure:"mysql"`
+	Redis    RedisConfig    `mapstructure:"redis"`
+	Worker   WorkerConfig   `mapstructure:"worker"`
+	Storage  StorageConfig  `mapstructure:"storage"`
+	Upstream UpstreamConfig `mapstructure:"upstream"`
+	Reaper   ReaperConfig   `mapstructure:"reaper"`
+	Log      LogConfig      `mapstructure:"log"`
+}
+
+type ServerConfig struct {
+	Addr         string        `mapstructure:"addr"`
+	ReadTimeout  time.Duration `mapstructure:"read_timeout"`
+	WriteTimeout time.Duration `mapstructure:"write_timeout"`
+}
+
+type MySQLConfig struct {
+	DSN          string `mapstructure:"dsn"`
+	MaxOpenConns int    `mapstructure:"max_open_conns"`
+	MaxIdleConns int    `mapstructure:"max_idle_conns"`
+}
+
+type RedisConfig struct {
+	Addr     string `mapstructure:"addr"`
+	DB       int    `mapstructure:"db"`
+	Password string `mapstructure:"password"`
+}
+
+type WorkerConfig struct {
+	PoolSize        int           `mapstructure:"pool_size"`
+	UpstreamTimeout time.Duration `mapstructure:"upstream_timeout"`
+	RetryMax        int           `mapstructure:"retry_max"`
+}
+
+type StorageConfig struct {
+	Local LocalStorageConfig `mapstructure:"local"`
+}
+
+type LocalStorageConfig struct {
+	BaseDir       string `mapstructure:"base_dir"`
+	FileURLPrefix string `mapstructure:"file_url_prefix"`
+}
+
+type UpstreamConfig struct {
+	BaseURL string `mapstructure:"base_url"`
+	APIKey  string `mapstructure:"api_key"`
+}
+
+type ReaperConfig struct {
+	PendingTimeout time.Duration `mapstructure:"pending_timeout"`
+	PELTimeout     time.Duration `mapstructure:"pel_timeout"`
+}
+
+type LogConfig struct {
+	Level string `mapstructure:"level"`
+}
+
+func Load(path string) (*Config, error) {
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.SetEnvPrefix("IMAGE2")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	if err := v.ReadInConfig(); err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		return nil, fmt.Errorf("unmarshal config: %w", err)
+	}
+	return &cfg, nil
+}

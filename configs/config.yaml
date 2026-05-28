@@ -1,0 +1,35 @@
+server:
+  addr: ":8080"
+  read_timeout: 30s
+  write_timeout: 30s
+
+mysql:
+  dsn: "image2:image2pass@tcp(127.0.0.1:3306)/image2?parseTime=true&charset=utf8mb4&loc=UTC"
+  max_open_conns: 50
+  max_idle_conns: 10
+
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+  password: ""
+
+worker:
+  pool_size: 32
+  upstream_timeout: 10m
+  retry_max: 2
+
+storage:
+  local:
+    base_dir: "./data/images"
+    file_url_prefix: "http://127.0.0.1:8080/v1/files"
+
+upstream:
+  base_url: "http://127.0.0.1:9000"
+  api_key: ""
+
+reaper:
+  pending_timeout: 60s
+  pel_timeout: 15m
+
+log:
+  level: "info"
