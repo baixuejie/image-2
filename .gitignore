@@ -1,0 +1,22 @@
+# Binaries
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Local data
+/data/
+/tmp/
+
+# Env
+.env
+.env.local
+
+# Coverage
+coverage.out
