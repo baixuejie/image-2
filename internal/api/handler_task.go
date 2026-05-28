@@ -48,6 +48,9 @@ func buildErrorBody(t *task.Task) []byte {
 	return wrapEnvelope(t, t.ErrorPayload, "error")
 }
 
+// wrapEnvelope is a Phase-2 stub. payload and kind are reserved for Phase 3
+// when the worker populates ResultPayload/ErrorPayload; until then data is
+// always returned as an empty array regardless of what is stored.
 func wrapEnvelope(t *task.Task, _ []byte, _ string) []byte {
 	out, _ := jsonMarshal(gin.H{
 		"task_id": t.ID,
