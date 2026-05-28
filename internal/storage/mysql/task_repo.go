@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/baixuejie/image-2/internal/task"
 )
@@ -78,4 +79,52 @@ func (r *TaskRepo) GetByID(ctx context.Context, id task.TaskID) (*task.Task, err
 		t.FinishedAt = &finishedAt.Time
 	}
 	return &t, nil
+}
+
+const (
+	updateRunningSQL = `UPDATE image_tasks
+		SET status = 'running', started_at = ?
+		WHERE task_id = ?`
+	updateSuccessSQL = `UPDATE image_tasks
+		SET status = 'success', result_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+	updateFailedSQL = `UPDATE image_tasks
+		SET status = 'failed', error_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+)
+
+func (r *TaskRepo) UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateRunningSQL, startedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateSuccessSQL, resultJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateFailedSQL, errorJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
 }
