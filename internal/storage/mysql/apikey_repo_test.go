@@ -53,6 +53,9 @@ func TestAPIKeyRepo_CacheHit(t *testing.T) {
 	if dsn == "" {
 		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
 	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
 	db, err := Open(dsn, 5, 2)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -62,9 +65,11 @@ func TestAPIKeyRepo_CacheHit(t *testing.T) {
 	plain := "sk-cache-" + time.Now().Format("150405.000000")
 	sum := sha256.Sum256([]byte(plain))
 	hash := hex.EncodeToString(sum[:])
-	_, _ = db.Exec(
+	if _, err := db.Exec(
 		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
-		 VALUES (?, 'c', 60, 5, 1, NOW())`, hash)
+		 VALUES (?, 'c', 60, 5, 1, NOW())`, hash); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
 	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM api_keys WHERE key_hash = ?`, hash) })
 
 	repo := NewAPIKeyRepo(db, time.Minute)
