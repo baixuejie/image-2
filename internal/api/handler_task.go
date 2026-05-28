@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -22,12 +23,6 @@ func TaskHandler(svc TaskService) gin.HandlerFunc {
 			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to load task.", ""))
 			return
 		}
-		out := gin.H{
-			"task_id": t.ID,
-			"status":  t.Status,
-			"created": t.CreatedAt.Unix(),
-			"data":    []any{},
-		}
 		if len(t.ResultPayload) > 0 {
 			c.Data(http.StatusOK, "application/json", buildResultBody(t))
 			return
@@ -36,27 +31,48 @@ func TaskHandler(svc TaskService) gin.HandlerFunc {
 			c.Data(http.StatusOK, "application/json", buildErrorBody(t))
 			return
 		}
-		c.JSON(http.StatusOK, out)
+		c.JSON(http.StatusOK, gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
 	}
 }
 
 func buildResultBody(t *task.Task) []byte {
-	return wrapEnvelope(t, t.ResultPayload, "result")
+	return wrapEnvelope(t, t.ResultPayload)
 }
 
 func buildErrorBody(t *task.Task) []byte {
-	return wrapEnvelope(t, t.ErrorPayload, "error")
+	return wrapEnvelope(t, t.ErrorPayload)
 }
 
-// wrapEnvelope is a Phase-2 stub. payload and kind are reserved for Phase 3
-// when the worker populates ResultPayload/ErrorPayload; until then data is
-// always returned as an empty array regardless of what is stored.
-func wrapEnvelope(t *task.Task, _ []byte, _ string) []byte {
-	out, _ := jsonMarshal(gin.H{
-		"task_id": t.ID,
-		"status":  t.Status,
-		"created": t.CreatedAt.Unix(),
-		"data":    []any{},
-	})
+// wrapEnvelope merges the stored OpenAI-shape payload with the async envelope
+// fields (task_id, status, created). Top-level fields from the envelope take
+// precedence; everything else stored by the worker (data, usage, error, ...)
+// is preserved verbatim. If the payload is missing or invalid, fall back to a
+// minimal envelope with an empty data array.
+func wrapEnvelope(t *task.Task, payload []byte) []byte {
+	merged := map[string]any{}
+	if len(payload) > 0 {
+		_ = json.Unmarshal(payload, &merged)
+	}
+	merged["task_id"] = t.ID
+	merged["status"] = t.Status
+	merged["created"] = t.CreatedAt.Unix()
+	if _, ok := merged["data"]; !ok && len(t.ErrorPayload) == 0 {
+		merged["data"] = []any{}
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		fallback, _ := jsonMarshal(gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+		return fallback
+	}
 	return out
 }
