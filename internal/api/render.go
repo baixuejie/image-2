@@ -6,6 +6,5 @@ import (
 )
 
 func renderErr(c *gin.Context, e *apperr.Error) {
-	c.Header("Content-Type", "application/json; charset=utf-8")
 	c.AbortWithStatusJSON(e.HTTPStatus(), e)
 }
