@@ -157,6 +157,53 @@ func TestProcessor_Success(t *testing.T) {
 	}
 }
 
+func TestProcessor_PropagatesUsage(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1, "size": "1024x1024"})
+	tk := &task.Task{ID: "img_u", Type: task.TypeGeneration, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	usageJSON := json.RawMessage(`{"total_tokens":4096,"input_tokens":256,"output_tokens":3840,"input_tokens_details":{"text_tokens":256,"image_tokens":0}}`)
+	up := &fakeUpstream{resp: &upstream.GenerateResponse{
+		Created: 1, Images: [][]byte{{0x01}}, Usage: usageJSON,
+	}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(tr.resultJS, &got); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	usage, ok := got["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("result_payload missing usage object: %s", tr.resultJS)
+	}
+	if int(usage["total_tokens"].(float64)) != 4096 {
+		t.Errorf("total_tokens lost: %+v", usage)
+	}
+}
+
+func TestProcessor_OmitsUsageWhenAbsent(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1, "size": "1024x1024"})
+	tk := &task.Task{ID: "img_n", Type: task.TypeGeneration, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{{0x01}}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(tr.resultJS, &got); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if _, present := got["usage"]; present {
+		t.Errorf("usage should be omitted when upstream sends none, got: %s", tr.resultJS)
+	}
+}
+
 func TestProcessor_4xxNoRetry(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
 	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}

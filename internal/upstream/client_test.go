@@ -29,6 +29,15 @@ func TestClient_Generate_OK(t *testing.T) {
 			"data": []map[string]string{
 				{"b64_json": base64.StdEncoding.EncodeToString(want)},
 			},
+			"usage": map[string]any{
+				"total_tokens":  4096,
+				"input_tokens":  256,
+				"output_tokens": 3840,
+				"input_tokens_details": map[string]any{
+					"text_tokens":  256,
+					"image_tokens": 0,
+				},
+			},
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -44,6 +53,33 @@ func TestClient_Generate_OK(t *testing.T) {
 	}
 	if got.Created != 1748428800 || len(got.Images) != 1 || string(got.Images[0]) != string(want) {
 		t.Fatalf("unexpected: %+v", got)
+	}
+	if len(got.Usage) == 0 {
+		t.Fatalf("usage not propagated; got %+v", got)
+	}
+	var usage map[string]any
+	if err := json.Unmarshal(got.Usage, &usage); err != nil {
+		t.Fatalf("usage unmarshal: %v", err)
+	}
+	if int(usage["total_tokens"].(float64)) != 4096 {
+		t.Errorf("total_tokens lost: %+v", usage)
+	}
+}
+
+func TestClient_Generate_NoUsageField(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"created": 1,
+			"data":    []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte("X"))}},
+		})
+	}))
+	defer srv.Close()
+	got, err := New(srv.URL, "k", time.Second).Generate(context.Background(), GenerateRequest{Prompt: "x", N: 1})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if len(got.Usage) != 0 {
+		t.Errorf("usage should be empty when upstream omits it, got %s", got.Usage)
 	}
 }
 

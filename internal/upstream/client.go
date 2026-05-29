@@ -82,6 +82,12 @@ type EditRequest struct {
 type GenerateResponse struct {
 	Created int64
 	Images  [][]byte
+	// Usage is the verbatim "usage" object from upstream (token accounting).
+	// Empty when upstream omits it; passed through unchanged so the success
+	// envelope keeps the OpenAI-shape structure {total_tokens, input_tokens,
+	// output_tokens, input_tokens_details:{...}} regardless of which fields
+	// upstream chooses to include.
+	Usage json.RawMessage
 }
 
 type wireResponse struct {
@@ -89,6 +95,7 @@ type wireResponse struct {
 	Data    []struct {
 		B64JSON string `json:"b64_json"`
 	} `json:"data"`
+	Usage json.RawMessage `json:"usage,omitempty"`
 }
 
 func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error) {
@@ -225,7 +232,7 @@ func decode(raw []byte, status int) (*GenerateResponse, error) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return nil, &HTTPError{StatusCode: status, Body: raw, Wrapped: fmt.Errorf("decode upstream: %w", err)}
 	}
-	out := &GenerateResponse{Created: wire.Created}
+	out := &GenerateResponse{Created: wire.Created, Usage: wire.Usage}
 	for i, item := range wire.Data {
 		decoded, err := base64.StdEncoding.DecodeString(item.B64JSON)
 		if err != nil {

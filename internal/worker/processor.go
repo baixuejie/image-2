@@ -238,10 +238,14 @@ func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outpu
 		}
 		data = append(data, map[string]any{"url": p.FileURLPrefix + "/" + string(fid)})
 	}
-	resultJSON, _ := json.Marshal(map[string]any{
+	envelope := map[string]any{
 		"created": resp.Created,
 		"data":    data,
-	})
+	}
+	if len(resp.Usage) > 0 {
+		envelope["usage"] = json.RawMessage(resp.Usage)
+	}
+	resultJSON, _ := json.Marshal(envelope)
 	return p.Tasks.UpdateSuccess(ctx, taskID, resultJSON, p.Clock.Now())
 }
 
