@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +91,109 @@ func TestClient_Generate_Timeout(t *testing.T) {
 	_, err := c.Generate(context.Background(), GenerateRequest{Prompt: "x", N: 1})
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("err = %v want ErrTimeout", err)
+	}
+}
+
+func TestClient_Edit_OK(t *testing.T) {
+	wantOut := []byte("EDITEDPNG-1")
+	var (
+		seenPrompt string
+		seenN      string
+		seenImages [][]byte
+		seenMask   []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer up-key" {
+			t.Errorf("auth header = %q want Bearer up-key", got)
+		}
+		ct := r.Header.Get("Content-Type")
+		if !strings.HasPrefix(ct, "multipart/form-data") {
+			t.Errorf("content-type = %q want multipart/form-data...", ct)
+		}
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		}
+		seenPrompt = r.FormValue("prompt")
+		seenN = r.FormValue("n")
+		for _, fh := range r.MultipartForm.File["image[]"] {
+			f, err := fh.Open()
+			if err != nil {
+				t.Errorf("open image part: %v", err)
+				continue
+			}
+			b, _ := io.ReadAll(f)
+			f.Close()
+			seenImages = append(seenImages, b)
+		}
+		if mhs := r.MultipartForm.File["mask"]; len(mhs) == 1 {
+			f, err := mhs[0].Open()
+			if err == nil {
+				seenMask, _ = io.ReadAll(f)
+				f.Close()
+			}
+		}
+		resp := map[string]any{
+			"created": 1748428900,
+			"data": []map[string]string{
+				{"b64_json": base64.StdEncoding.EncodeToString(wantOut)},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	in := []byte("INPUT-1")
+	mask := []byte("MASKBYTES")
+	c := New(srv.URL, "up-key", 5*time.Second)
+	got, err := c.Edit(context.Background(), EditRequest{
+		Model:      "gpt-image-2",
+		Prompt:     "edit me",
+		N:          1,
+		Size:       "1024x1024",
+		Images:     [][]byte{in},
+		ImageMimes: []string{"image/png"},
+		Mask:       mask,
+		MaskMime:   "image/png",
+	})
+	if err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	if got.Created != 1748428900 || len(got.Images) != 1 || string(got.Images[0]) != string(wantOut) {
+		t.Fatalf("unexpected: %+v", got)
+	}
+	if seenPrompt != "edit me" {
+		t.Errorf("prompt = %q", seenPrompt)
+	}
+	if seenN != "1" {
+		t.Errorf("n = %q", seenN)
+	}
+	if len(seenImages) != 1 || string(seenImages[0]) != string(in) {
+		t.Errorf("image bytes mismatch: got %v", seenImages)
+	}
+	if string(seenMask) != string(mask) {
+		t.Errorf("mask bytes mismatch: got %q", seenMask)
+	}
+}
+
+func TestClient_Edit_4xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"error":"bad mask"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k", time.Second)
+	_, err := c.Edit(context.Background(), EditRequest{
+		Prompt: "x", N: 1,
+		Images:     [][]byte{[]byte("img")},
+		ImageMimes: []string{"image/png"},
+	})
+	if !errors.Is(err, Err4xx) {
+		t.Fatalf("err = %v want Err4xx", err)
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != 422 {
+		t.Fatalf("expected HTTPError 422, got %v", err)
 	}
 }

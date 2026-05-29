@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -62,6 +65,20 @@ type GenerateRequest struct {
 	OutputFormat string `json:"output_format,omitempty"`
 }
 
+type EditRequest struct {
+	Model        string
+	Prompt       string
+	N            int
+	Size         string
+	Quality      string
+	Background   string
+	OutputFormat string
+	Images       [][]byte
+	ImageMimes   []string
+	Mask         []byte
+	MaskMime     string
+}
+
 type GenerateResponse struct {
 	Created int64
 	Images  [][]byte
@@ -91,7 +108,98 @@ func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*GenerateRe
 	if c.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
+	return c.do(httpReq)
+}
 
+func (c *Client) Edit(ctx context.Context, req EditRequest) (*GenerateResponse, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	writeField := func(name, value string) error {
+		if value == "" {
+			return nil
+		}
+		return mw.WriteField(name, value)
+	}
+	if err := writeField("model", req.Model); err != nil {
+		return nil, fmt.Errorf("write model: %w", err)
+	}
+	if err := mw.WriteField("prompt", req.Prompt); err != nil {
+		return nil, fmt.Errorf("write prompt: %w", err)
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+	if err := mw.WriteField("n", strconv.Itoa(req.N)); err != nil {
+		return nil, fmt.Errorf("write n: %w", err)
+	}
+	if err := writeField("size", req.Size); err != nil {
+		return nil, fmt.Errorf("write size: %w", err)
+	}
+	if err := writeField("quality", req.Quality); err != nil {
+		return nil, fmt.Errorf("write quality: %w", err)
+	}
+	if err := writeField("background", req.Background); err != nil {
+		return nil, fmt.Errorf("write background: %w", err)
+	}
+	if err := writeField("output_format", req.OutputFormat); err != nil {
+		return nil, fmt.Errorf("write output_format: %w", err)
+	}
+
+	for i, img := range req.Images {
+		mime := "image/png"
+		if i < len(req.ImageMimes) && req.ImageMimes[i] != "" {
+			mime = req.ImageMimes[i]
+		}
+		ext := extForMIME(mime)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image[]"; filename="image-%d.%s"`, i, ext))
+		h.Set("Content-Type", mime)
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, fmt.Errorf("part image %d: %w", i, err)
+		}
+		if _, err := pw.Write(img); err != nil {
+			return nil, fmt.Errorf("write image %d: %w", i, err)
+		}
+	}
+	if len(req.Mask) > 0 {
+		mime := req.MaskMime
+		if mime == "" {
+			mime = "image/png"
+		}
+		ext := extForMIME(mime)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="mask"; filename="mask.%s"`, ext))
+		h.Set("Content-Type", mime)
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, fmt.Errorf("part mask: %w", err)
+		}
+		if _, err := pw.Write(req.Mask); err != nil {
+			return nil, fmt.Errorf("write mask: %w", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, fmt.Errorf("close multipart: %w", err)
+	}
+
+	endpoint, err := url.JoinPath(c.baseURL, "/v1/images/edits")
+	if err != nil {
+		return nil, fmt.Errorf("join url: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	return c.do(httpReq)
+}
+
+func (c *Client) do(httpReq *http.Request) (*GenerateResponse, error) {
 	resp, err := c.hc.Do(httpReq)
 	if err != nil {
 		if isTimeout(err) {
@@ -126,6 +234,17 @@ func decode(raw []byte, status int) (*GenerateResponse, error) {
 		out.Images = append(out.Images, decoded)
 	}
 	return out, nil
+}
+
+func extForMIME(mime string) string {
+	switch mime {
+	case "image/jpeg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	default:
+		return "png"
+	}
 }
 
 func isTimeout(err error) bool {
