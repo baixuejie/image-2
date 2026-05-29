@@ -20,6 +20,7 @@ import (
 	"github.com/baixuejie/image-2/internal/queue"
 	"github.com/baixuejie/image-2/internal/ratelimit"
 	"github.com/baixuejie/image-2/internal/secret"
+	"github.com/baixuejie/image-2/internal/storage/cachedtask"
 	"github.com/baixuejie/image-2/internal/storage/localfile"
 	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
 	"github.com/baixuejie/image-2/internal/storage/redisx"
@@ -84,10 +85,13 @@ func main() {
 	fileRepo := mysqlrepo.NewFileRepo(db)
 	limiter := ratelimit.New(rdb)
 	producer := queue.NewProducer(rdb, mainStream)
-	svc := task.NewService(taskRepo, producer)
+	// Cached layer wraps taskRepo for everything except the callback sender,
+	// which needs the live CallbackSecret (intentionally not cached).
+	cachedTasks := cachedtask.New(taskRepo, rdb, cachedtask.DefaultTTL)
+	svc := task.NewService(cachedTasks, producer)
 	store := localfile.New(cfg.Storage.Local.BaseDir)
 	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
-	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
+	processor := worker.NewProcessor(cachedTasks, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
 
 	callbackProducer := queue.NewProducer(rdb, callbackStream)
 	processor.CallbackEnq = callbackProducer
@@ -104,7 +108,7 @@ func main() {
 		APIKeys:       apiKeyRepo,
 		RateLimiter:   limiter,
 		TaskService:   svc,
-		TaskOwners:    taskRepo,
+		TaskOwners:    cachedTasks,
 		Files:         fileRepo,
 		LocalFiles:    store,
 		CallbackGuard: callbackGuard,
@@ -123,9 +127,9 @@ func main() {
 	}
 
 	bootReaper := queue.NewReaper(rdb, mainStream, mainGroup, "boot-recover", 0)
-	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
+	bootHandler := worker.ReaperHandler(cachedTasks, rdb, producer, mainStream, mainGroup, retryMax)
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, mainStream, mainGroup, time.Now().Add(-24*time.Hour), bootHandler); err != nil {
+	if err := worker.BootRecover(bootCtx, rdb, cachedTasks, producer, bootReaper, mainStream, mainGroup, time.Now().Add(-24*time.Hour), bootHandler); err != nil {
 		logger.Error("boot recover", zap.Error(err))
 	}
 	bootCancel()
@@ -155,7 +159,7 @@ func main() {
 		reaperInterval = time.Minute
 	}
 	liveReaper := queue.NewReaper(rdb, mainStream, mainGroup, "reaper", minIdle)
-	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
+	liveHandler := worker.ReaperHandler(cachedTasks, rdb, producer, mainStream, mainGroup, retryMax)
 	go func() {
 		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
 		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
