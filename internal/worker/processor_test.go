@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -63,10 +64,15 @@ func (s *fakeStore) Save(_ context.Context, id task.FileID, ext string, content 
 }
 
 type fakeUpstream struct {
-	resp     *upstream.GenerateResponse
-	err      error
-	errSeq   []error
-	calls    int
+	resp      *upstream.GenerateResponse
+	err       error
+	errSeq    []error
+	calls     int
+	editResp  *upstream.GenerateResponse
+	editErr   error
+	editSeq   []error
+	editCalls int
+	editReq   upstream.EditRequest
 }
 
 func (u *fakeUpstream) Generate(_ context.Context, _ upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
@@ -83,9 +89,24 @@ func (u *fakeUpstream) Generate(_ context.Context, _ upstream.GenerateRequest) (
 	return u.resp, nil
 }
 
+func (u *fakeUpstream) Edit(_ context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
+	u.editCalls++
+	u.editReq = req
+	if len(u.editSeq) > 0 {
+		e := u.editSeq[0]
+		u.editSeq = u.editSeq[1:]
+		if e != nil {
+			return nil, e
+		}
+	} else if u.editErr != nil {
+		return nil, u.editErr
+	}
+	return u.editResp, nil
+}
+
 type fakeClock struct {
-	now    time.Time
-	slept  []time.Duration
+	now   time.Time
+	slept []time.Duration
 }
 
 func (c *fakeClock) Now() time.Time { return c.now }
@@ -186,6 +207,76 @@ func TestProcessor_GetByIDError(t *testing.T) {
 	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, &fakeUpstream{}, clk)
 	if err := p.Process(context.Background(), "img_x"); err == nil {
 		t.Fatal("expected error from GetByID")
+	}
+}
+
+func TestProcessor_Edit_Success(t *testing.T) {
+	in := []byte("INPUT-1")
+	mask := []byte("MASKBYTES")
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "gpt-image-2",
+		"prompt":      "edit me",
+		"n":           1,
+		"size":        "1024x1024",
+		"images":      []string{base64.StdEncoding.EncodeToString(in)},
+		"image_mimes": []string{"image/png"},
+		"mask":        base64.StdEncoding.EncodeToString(mask),
+		"mask_mime":   "image/png",
+	})
+	tk := &task.Task{ID: "img_e", Type: task.TypeEdit, RequestPayload: payload, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	up := &fakeUpstream{editResp: &upstream.GenerateResponse{Created: 99, Images: [][]byte{[]byte("OUT-1")}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if up.editCalls != 1 || up.calls != 0 {
+		t.Errorf("expected edit only, generate=%d edit=%d", up.calls, up.editCalls)
+	}
+	if tr.running != tk.ID || tr.success != tk.ID {
+		t.Fatalf("transitions missing: running=%q success=%q", tr.running, tr.success)
+	}
+	if len(fr.inserted) != 1 || len(st.saved) != 1 || string(st.saved[0]) != "OUT-1" {
+		t.Errorf("file persistence failed: files=%d saves=%v", len(fr.inserted), st.saved)
+	}
+	if len(up.editReq.Images) != 1 || string(up.editReq.Images[0]) != string(in) {
+		t.Errorf("decoded images mismatch: %v", up.editReq.Images)
+	}
+	if string(up.editReq.Mask) != string(mask) {
+		t.Errorf("decoded mask mismatch: %q", up.editReq.Mask)
+	}
+	if !strings.Contains(string(tr.resultJS), `"created":99`) {
+		t.Errorf("result payload: %s", tr.resultJS)
+	}
+}
+
+func TestProcessor_Edit_4xxNoRetry(t *testing.T) {
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "gpt-image-2",
+		"prompt":      "edit me",
+		"n":           1,
+		"size":        "1024x1024",
+		"images":      []string{base64.StdEncoding.EncodeToString([]byte("IN"))},
+		"image_mimes": []string{"image/png"},
+	})
+	tk := &task.Task{ID: "img_e", Type: task.TypeEdit, RequestPayload: payload}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{editErr: wrap4xx()}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process should swallow 4xx: %v", err)
+	}
+	if up.editCalls != 1 {
+		t.Errorf("must not retry 4xx, edit calls=%d", up.editCalls)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed")
 	}
 }
 
