@@ -24,7 +24,7 @@ var allowedEditMIMEs = map[string]struct{}{
 	"image/webp": {},
 }
 
-func EditHandler(svc TaskService) gin.HandlerFunc {
+func EditHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if err := c.Request.ParseMultipartForm(editMaxMemory); err != nil {
 			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed multipart body.", ""))
@@ -144,6 +144,14 @@ func EditHandler(svc TaskService) gin.HandlerFunc {
 			maskMIME = sniffed
 		}
 
+		callbackURL := c.GetHeader("X-Callback-Url")
+		if callbackURL != "" && guard != nil {
+			if err := guard.Validate(callbackURL); err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_callback_url", "callback url is not allowed: "+err.Error(), "X-Callback-Url"))
+				return
+			}
+		}
+
 		b64Images := make([]string, 0, len(imageBytes))
 		for _, b := range imageBytes {
 			b64Images = append(b64Images, base64.StdEncoding.EncodeToString(b))
@@ -169,7 +177,7 @@ func EditHandler(svc TaskService) gin.HandlerFunc {
 			APIKeyID:       k.ID,
 			Type:           task.TypeEdit,
 			RequestPayload: raw,
-			CallbackURL:    c.GetHeader("X-Callback-Url"),
+			CallbackURL:    callbackURL,
 			CallbackSecret: c.GetHeader("X-Callback-Secret"),
 		})
 		if err != nil {

@@ -21,14 +21,22 @@ type LocalFiles interface {
 	Open(path string) (io.ReadCloser, error)
 }
 
+// CallbackGuard validates a user-supplied callback URL before we accept the
+// task. Implementations must reject SSRF-prone URLs (loopback, private,
+// link-local) and any non-http/https schemes.
+type CallbackGuard interface {
+	Validate(rawURL string) error
+}
+
 type Deps struct {
-	Registry    *prometheus.Registry
-	Metrics     *metrics.Metrics
-	APIKeys     APIKeyFinder
-	RateLimiter *ratelimit.Limiter
-	TaskService TaskService
-	Files       FileFinder
-	LocalFiles  LocalFiles
+	Registry      *prometheus.Registry
+	Metrics       *metrics.Metrics
+	APIKeys       APIKeyFinder
+	RateLimiter   *ratelimit.Limiter
+	TaskService   TaskService
+	Files         FileFinder
+	LocalFiles    LocalFiles
+	CallbackGuard CallbackGuard
 }
 
 func NewServer(d Deps) http.Handler {
@@ -41,8 +49,8 @@ func NewServer(d Deps) http.Handler {
 
 	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
 		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
-		v1.POST("/images/generations", GenerationHandler(d.TaskService))
-		v1.POST("/images/edits", EditHandler(d.TaskService))
+		v1.POST("/images/generations", GenerationHandler(d.TaskService, d.CallbackGuard))
+		v1.POST("/images/edits", EditHandler(d.TaskService, d.CallbackGuard))
 		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
 		if d.Files != nil && d.LocalFiles != nil {
 			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))

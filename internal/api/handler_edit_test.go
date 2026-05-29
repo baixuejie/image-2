@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -46,9 +47,10 @@ func writeImagePart(t *testing.T, mw *multipart.Writer, field, filename, ct stri
 func TestEditHandler_OK(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := &stubService{out: &task.Task{ID: "img_e", Status: task.StatusPending}}
+	guard := &stubGuard{}
 	r := gin.New()
 	r.Use(injectAPIKey(11))
-	r.POST("/v1/images/edits", EditHandler(svc))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -93,6 +95,9 @@ func TestEditHandler_OK(t *testing.T) {
 	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
 		t.Errorf("callback not propagated: %+v", svc.gotReq)
 	}
+	if guard.got != "https://hook.example.com/cb" {
+		t.Errorf("guard not invoked: got=%q", guard.got)
+	}
 
 	var got map[string]any
 	if err := json.Unmarshal(svc.gotReq.RequestPayload, &got); err != nil {
@@ -123,9 +128,10 @@ func TestEditHandler_OK(t *testing.T) {
 func TestEditHandler_RejectsMissingPrompt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := &stubService{}
+	guard := &stubGuard{}
 	r := gin.New()
 	r.Use(injectAPIKey(11))
-	r.POST("/v1/images/edits", EditHandler(svc))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -149,9 +155,10 @@ func TestEditHandler_RejectsMissingPrompt(t *testing.T) {
 func TestEditHandler_RejectsBadMime(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := &stubService{}
+	guard := &stubGuard{}
 	r := gin.New()
 	r.Use(injectAPIKey(11))
-	r.POST("/v1/images/edits", EditHandler(svc))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -169,5 +176,37 @@ func TestEditHandler_RejectsBadMime(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "invalid_image_type") {
 		t.Fatalf("body=%s", w.Body.String())
+	}
+}
+
+func TestEditHandler_RejectsInvalidCallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_e", Status: task.StatusPending}}
+	guard := &stubGuard{err: errors.New("nope")}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("prompt", "x")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Callback-Url", "http://192.168.1.1/cb")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_callback_url") {
+		t.Fatalf("body should mention invalid_callback_url: %s", w.Body.String())
+	}
+	if guard.got != "http://192.168.1.1/cb" {
+		t.Fatalf("guard not invoked: %q", guard.got)
 	}
 }

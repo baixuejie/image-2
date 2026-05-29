@@ -32,7 +32,7 @@ var allowedSizes = map[string]struct{}{
 	"1024x1024": {}, "1024x1536": {}, "1536x1024": {}, "auto": {},
 }
 
-func GenerationHandler(svc TaskService) gin.HandlerFunc {
+func GenerationHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body generationRequest
 		if err := c.ShouldBindJSON(&body); err != nil {
@@ -61,6 +61,13 @@ func GenerationHandler(svc TaskService) gin.HandlerFunc {
 			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_size", "size not supported.", "size"))
 			return
 		}
+		callbackURL := c.GetHeader("X-Callback-Url")
+		if callbackURL != "" && guard != nil {
+			if err := guard.Validate(callbackURL); err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_callback_url", "callback url is not allowed: "+err.Error(), "X-Callback-Url"))
+				return
+			}
+		}
 		k, _ := APIKeyFromContext(c)
 		raw, _ := json.Marshal(body)
 
@@ -68,7 +75,7 @@ func GenerationHandler(svc TaskService) gin.HandlerFunc {
 			APIKeyID:       k.ID,
 			Type:           task.TypeGeneration,
 			RequestPayload: raw,
-			CallbackURL:    c.GetHeader("X-Callback-Url"),
+			CallbackURL:    callbackURL,
 			CallbackSecret: c.GetHeader("X-Callback-Secret"),
 		})
 		if err != nil {
