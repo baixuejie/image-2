@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/baixuejie/image-2/internal/api"
+	"github.com/baixuejie/image-2/internal/callback"
 	"github.com/baixuejie/image-2/internal/config"
 	applog "github.com/baixuejie/image-2/internal/log"
 	"github.com/baixuejie/image-2/internal/metrics"
@@ -24,6 +26,13 @@ import (
 	"github.com/baixuejie/image-2/internal/worker"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
+)
+
+const (
+	mainStream     = "image:queue"
+	mainGroup      = "workers"
+	callbackStream = "image:callback:queue"
+	callbackGroup  = "callback-workers"
 )
 
 func main() {
@@ -58,23 +67,30 @@ func main() {
 	taskRepo := mysqlrepo.NewTaskRepo(db)
 	fileRepo := mysqlrepo.NewFileRepo(db)
 	limiter := ratelimit.New(rdb)
-	producer := queue.NewProducer(rdb, "image:queue")
+	producer := queue.NewProducer(rdb, mainStream)
 	svc := task.NewService(taskRepo, producer)
 	store := localfile.New(cfg.Storage.Local.BaseDir)
 	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
 	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
 
+	callbackProducer := queue.NewProducer(rdb, callbackStream)
+	processor.CallbackEnq = callbackProducer
+
+	callbackGuard := callback.NewValidator()
+	callbackSender := callback.NewSender(taskRepo, &http.Client{Timeout: 10 * time.Second})
+
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg)
 
 	handler := api.NewServer(api.Deps{
-		Registry:    reg,
-		Metrics:     m,
-		APIKeys:     apiKeyRepo,
-		RateLimiter: limiter,
-		TaskService: svc,
-		Files:       fileRepo,
-		LocalFiles:  store,
+		Registry:      reg,
+		Metrics:       m,
+		APIKeys:       apiKeyRepo,
+		RateLimiter:   limiter,
+		TaskService:   svc,
+		Files:         fileRepo,
+		LocalFiles:    store,
+		CallbackGuard: callbackGuard,
 	})
 
 	srv := &http.Server{
@@ -89,10 +105,10 @@ func main() {
 		retryMax = 3
 	}
 
-	bootReaper := queue.NewReaper(rdb, "image:queue", "workers", "boot-recover", 0)
-	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	bootReaper := queue.NewReaper(rdb, mainStream, mainGroup, "boot-recover", 0)
+	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, "image:queue", "workers", time.Now().Add(-24*time.Hour), bootHandler); err != nil {
+	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, mainStream, mainGroup, time.Now().Add(-24*time.Hour), bootHandler); err != nil {
 		logger.Error("boot recover", zap.Error(err))
 	}
 	bootCancel()
@@ -100,7 +116,7 @@ func main() {
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	defer poolCancel()
 	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
-		return queue.NewConsumer(rdb, "image:queue", "workers")
+		return queue.NewConsumer(rdb, mainStream, mainGroup)
 	}, func(ctx context.Context, taskID string) error {
 		return processor.Process(ctx, task.TaskID(taskID))
 	})
@@ -121,14 +137,37 @@ func main() {
 	if reaperInterval <= 0 {
 		reaperInterval = time.Minute
 	}
-	liveReaper := queue.NewReaper(rdb, "image:queue", "workers", "reaper", minIdle)
-	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	liveReaper := queue.NewReaper(rdb, mainStream, mainGroup, "reaper", minIdle)
+	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
 	go func() {
 		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
 		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
 			logger.Error("reaper exited", zap.Error(err))
 		}
 	}()
+
+	cbCtx, cbCancel := context.WithCancel(context.Background())
+	defer cbCancel()
+	cbPoolSize := cfg.Callback.PoolSize
+	if cbPoolSize <= 0 {
+		cbPoolSize = 4
+	}
+	cbConsumer := queue.NewConsumer(rdb, callbackStream, callbackGroup)
+	if err := cbConsumer.EnsureGroup(cbCtx); err != nil {
+		logger.Error("ensure callback group", zap.Error(err))
+	}
+	cbHandler := func(ctx context.Context, id string) error {
+		return callbackSender.Send(ctx, id)
+	}
+	for i := 0; i < cbPoolSize; i++ {
+		name := fmt.Sprintf("callback-%d", i)
+		go func(consumerName string) {
+			logger.Info("callback worker starting", zap.String("name", consumerName))
+			if err := cbConsumer.Run(cbCtx, consumerName, cbHandler); err != nil {
+				logger.Error("callback worker exited", zap.String("name", consumerName), zap.Error(err))
+			}
+		}(name)
+	}
 
 	go func() {
 		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))
@@ -142,6 +181,7 @@ func main() {
 	<-stop
 	logger.Info("shutting down")
 
+	cbCancel()
 	reaperCancel()
 	poolCancel()
 

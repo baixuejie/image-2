@@ -16,6 +16,7 @@ type Config struct {
 	Storage  StorageConfig  `mapstructure:"storage"`
 	Upstream UpstreamConfig `mapstructure:"upstream"`
 	Reaper   ReaperConfig   `mapstructure:"reaper"`
+	Callback CallbackConfig `mapstructure:"callback"`
 	Log      LogConfig      `mapstructure:"log"`
 }
 
@@ -60,6 +61,12 @@ type UpstreamConfig struct {
 type ReaperConfig struct {
 	PendingTimeout time.Duration `mapstructure:"pending_timeout"`
 	PELTimeout     time.Duration `mapstructure:"pel_timeout"`
+}
+
+// CallbackConfig controls the pool of workers that POST callbacks back to
+// user-supplied URLs.
+type CallbackConfig struct {
+	PoolSize int `mapstructure:"pool_size"`
 }
 
 type LogConfig struct {

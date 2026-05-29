@@ -36,6 +36,8 @@ upstream:
 reaper:
   pending_timeout: 30s
   pel_timeout: 5m
+callback:
+  pool_size: 6
 log:
   level: "debug"
 `)
@@ -58,6 +60,9 @@ log:
 	}
 	if cfg.Storage.Local.BaseDir != "/tmp/x" {
 		t.Errorf("Storage.Local.BaseDir = %q", cfg.Storage.Local.BaseDir)
+	}
+	if cfg.Callback.PoolSize != 6 {
+		t.Errorf("Callback.PoolSize = %d, want 6", cfg.Callback.PoolSize)
 	}
 }
 
@@ -90,6 +95,8 @@ upstream:
 reaper:
   pending_timeout: 1s
   pel_timeout: 1m
+callback:
+  pool_size: 0
 log:
   level: "info"
 `)
