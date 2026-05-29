@@ -5475,7 +5475,2645 @@ git tag -a phase-3-worker -m "Phase 3: worker + upstream + files"
 2. Crash simulation: kill worker mid-task; restart server; reaper republishes; eventually completes
 3. `git tag -a phase-4-edits-reaper -m "Phase 4: edits + reaper + boot recovery"`
 
-<<PHASE4_TASKS_PLACEHOLDER>>
+### Task 4.1: Repo: `IncrementRetry` + `ListPendingOrRunningSince`
+
+**Files:**
+- Modify: `internal/storage/mysql/task_repo.go`
+- Modify: `internal/storage/mysql/task_repo_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `internal/storage/mysql/task_repo_test.go`:
+
+```go
+func TestTaskRepo_IncrementRetryAndListPending(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(
+		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
+		 VALUES ('h-retry-test','t',60,5,1,NOW()) ON DUPLICATE KEY UPDATE name=VALUES(name)`,
+	); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+	var apiKeyID int64
+	if err := db.QueryRow(`SELECT id FROM api_keys WHERE key_hash='h-retry-test'`).Scan(&apiKeyID); err != nil {
+		t.Fatalf("read seed key id: %v", err)
+	}
+
+	repo := NewTaskRepo(db)
+	id := task.NewTaskID()
+	body, _ := json.Marshal(map[string]string{"prompt": "hi"})
+	if err := repo.Insert(context.Background(), &task.Task{
+		ID: id, APIKeyID: apiKeyID, Status: task.StatusPending, Type: task.TypeGeneration,
+		RequestPayload: body, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM image_tasks WHERE task_id = ?`, id) })
+
+	n1, err := repo.IncrementRetry(context.Background(), id)
+	if err != nil {
+		t.Fatalf("inc1: %v", err)
+	}
+	if n1 != 1 {
+		t.Errorf("first retry = %d want 1", n1)
+	}
+	n2, err := repo.IncrementRetry(context.Background(), id)
+	if err != nil {
+		t.Fatalf("inc2: %v", err)
+	}
+	if n2 != 2 {
+		t.Errorf("second retry = %d want 2", n2)
+	}
+
+	if _, err := repo.IncrementRetry(context.Background(), task.TaskID("img_missing_inc")); !errors.Is(err, ErrTaskNotFound) {
+		t.Errorf("missing inc err = %v want ErrTaskNotFound", err)
+	}
+
+	ids, err := repo.ListPendingOrRunningSince(context.Background(), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("list pending: %v", err)
+	}
+	found := false
+	for _, x := range ids {
+		if x == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("pending list missing %s, got %v", id, ids)
+	}
+
+	// Insert a second task that we mark as success; must NOT appear in the list.
+	doneID := task.NewTaskID()
+	if err := repo.Insert(context.Background(), &task.Task{
+		ID: doneID, APIKeyID: apiKeyID, Status: task.StatusPending, Type: task.TypeGeneration,
+		RequestPayload: body, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("insert done: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM image_tasks WHERE task_id = ?`, doneID) })
+	if err := repo.UpdateSuccess(context.Background(), doneID, []byte(`{}`), time.Now()); err != nil {
+		t.Fatalf("update success: %v", err)
+	}
+	ids, err = repo.ListPendingOrRunningSince(context.Background(), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("list pending 2: %v", err)
+	}
+	for _, x := range ids {
+		if x == doneID {
+			t.Errorf("success task should not appear in pending list: %v", ids)
+		}
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `IMAGE2_TEST_MYSQL_DSN='image2:image2pass@tcp(127.0.0.1:3306)/image2?parseTime=true&multiStatements=true' go test ./internal/storage/mysql/... -run TestTaskRepo_IncrementRetryAndListPending -count=1`
+Expected: FAIL — `IncrementRetry` and `ListPendingOrRunningSince` undefined.
+
+Without the DSN env, the test skips; that still confirms compilation failure when methods are missing.
+
+- [ ] **Step 3: Implement the new repo methods**
+
+Replace the body of `internal/storage/mysql/task_repo.go` with:
+
+```go
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+var ErrTaskNotFound = fmt.Errorf("mysql: %w", task.ErrNotFound)
+
+type TaskRepo struct {
+	db *sql.DB
+}
+
+func NewTaskRepo(db *sql.DB) *TaskRepo { return &TaskRepo{db: db} }
+
+const insertTaskSQL = `
+INSERT INTO image_tasks
+  (task_id, api_key_id, status, task_type, request_payload, callback_url, callback_secret, created_at, retry_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+
+func (r *TaskRepo) Insert(ctx context.Context, t *task.Task) error {
+	var cu, cs sql.NullString
+	if t.CallbackURL != "" {
+		cu = sql.NullString{String: t.CallbackURL, Valid: true}
+	}
+	if t.CallbackSecret != "" {
+		cs = sql.NullString{String: t.CallbackSecret, Valid: true}
+	}
+	_, err := r.db.ExecContext(ctx, insertTaskSQL,
+		string(t.ID), t.APIKeyID, string(t.Status), string(t.Type),
+		t.RequestPayload, cu, cs, t.CreatedAt,
+	)
+	return err
+}
+
+const selectTaskSQL = `
+SELECT task_id, api_key_id, status, task_type, request_payload,
+       IFNULL(callback_url, ''), IFNULL(callback_secret, ''),
+       result_payload, error_payload,
+       created_at, started_at, finished_at, retry_count
+FROM image_tasks WHERE task_id = ?`
+
+func (r *TaskRepo) GetByID(ctx context.Context, id task.TaskID) (*task.Task, error) {
+	var (
+		t                      task.Task
+		idStr, status, typeStr string
+		result, errPayload     sql.RawBytes
+		startedAt, finishedAt  sql.NullTime
+	)
+	err := r.db.QueryRowContext(ctx, selectTaskSQL, string(id)).Scan(
+		&idStr, &t.APIKeyID, &status, &typeStr, &t.RequestPayload,
+		&t.CallbackURL, &t.CallbackSecret, &result, &errPayload,
+		&t.CreatedAt, &startedAt, &finishedAt, &t.RetryCount,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.ID = task.TaskID(idStr)
+	t.Status = task.Status(status)
+	t.Type = task.TaskType(typeStr)
+	if len(result) > 0 {
+		t.ResultPayload = append([]byte(nil), result...)
+	}
+	if len(errPayload) > 0 {
+		t.ErrorPayload = append([]byte(nil), errPayload...)
+	}
+	if startedAt.Valid {
+		t.StartedAt = &startedAt.Time
+	}
+	if finishedAt.Valid {
+		t.FinishedAt = &finishedAt.Time
+	}
+	return &t, nil
+}
+
+const (
+	updateRunningSQL = `UPDATE image_tasks
+		SET status = 'running', started_at = ?
+		WHERE task_id = ?`
+	updateSuccessSQL = `UPDATE image_tasks
+		SET status = 'success', result_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+	updateFailedSQL = `UPDATE image_tasks
+		SET status = 'failed', error_payload = ?, finished_at = ?
+		WHERE task_id = ?`
+	incrementRetrySQL    = `UPDATE image_tasks SET retry_count = retry_count + 1 WHERE task_id = ?`
+	selectRetrySQL       = `SELECT retry_count FROM image_tasks WHERE task_id = ?`
+	listPendingSinceSQL  = `SELECT task_id FROM image_tasks
+		WHERE status IN ('pending','running') AND created_at > ?
+		ORDER BY created_at ASC`
+)
+
+func (r *TaskRepo) UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateRunningSQL, startedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateSuccessSQL, resultJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, updateFailedSQL, errorJSON, finishedAt, string(id))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func (r *TaskRepo) IncrementRetry(ctx context.Context, id task.TaskID) (int, error) {
+	res, err := r.db.ExecContext(ctx, incrementRetrySQL, string(id))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrTaskNotFound
+	}
+	var newCount int
+	if err := r.db.QueryRowContext(ctx, selectRetrySQL, string(id)).Scan(&newCount); err != nil {
+		return 0, err
+	}
+	return newCount, nil
+}
+
+func (r *TaskRepo) ListPendingOrRunningSince(ctx context.Context, since time.Time) ([]task.TaskID, error) {
+	rows, err := r.db.QueryContext(ctx, listPendingSinceSQL, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []task.TaskID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, task.TaskID(id))
+	}
+	return ids, rows.Err()
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `IMAGE2_TEST_MYSQL_DSN='image2:image2pass@tcp(127.0.0.1:3306)/image2?parseTime=true&multiStatements=true' go test ./internal/storage/mysql/... -run TestTaskRepo_IncrementRetryAndListPending -count=1 -v`
+Expected: PASS.
+
+Without infra: `go test ./internal/storage/mysql/... -run TestTaskRepo_IncrementRetryAndListPending -count=1` — test skips, but compilation must succeed.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/storage/mysql/task_repo.go internal/storage/mysql/task_repo_test.go
+git commit -m "feat(mysql): retry_count bump + list pending/running tasks"
+```
+
+---
+
+### Task 4.2: Upstream `Edit` (multipart POST)
+
+**Files:**
+- Modify: `internal/upstream/client.go`
+- Modify: `internal/upstream/client_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `internal/upstream/client_test.go`:
+
+```go
+func TestClient_Edit_OK(t *testing.T) {
+	wantOut := []byte("EDITEDPNG-1")
+	var (
+		seenPrompt string
+		seenN      string
+		seenImages [][]byte
+		seenMask   []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer up-key" {
+			t.Errorf("auth header = %q want Bearer up-key", got)
+		}
+		ct := r.Header.Get("Content-Type")
+		if !strings.HasPrefix(ct, "multipart/form-data") {
+			t.Errorf("content-type = %q want multipart/form-data...", ct)
+		}
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		}
+		seenPrompt = r.FormValue("prompt")
+		seenN = r.FormValue("n")
+		for _, fh := range r.MultipartForm.File["image[]"] {
+			f, err := fh.Open()
+			if err != nil {
+				t.Errorf("open image part: %v", err)
+				continue
+			}
+			b, _ := io.ReadAll(f)
+			f.Close()
+			seenImages = append(seenImages, b)
+		}
+		if mhs := r.MultipartForm.File["mask"]; len(mhs) == 1 {
+			f, err := mhs[0].Open()
+			if err == nil {
+				seenMask, _ = io.ReadAll(f)
+				f.Close()
+			}
+		}
+		resp := map[string]any{
+			"created": 1748428900,
+			"data": []map[string]string{
+				{"b64_json": base64.StdEncoding.EncodeToString(wantOut)},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	in := []byte("INPUT-1")
+	mask := []byte("MASKBYTES")
+	c := New(srv.URL, "up-key", 5*time.Second)
+	got, err := c.Edit(context.Background(), EditRequest{
+		Model:      "gpt-image-2",
+		Prompt:     "edit me",
+		N:          1,
+		Size:       "1024x1024",
+		Images:     [][]byte{in},
+		ImageMimes: []string{"image/png"},
+		Mask:       mask,
+		MaskMime:   "image/png",
+	})
+	if err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	if got.Created != 1748428900 || len(got.Images) != 1 || string(got.Images[0]) != string(wantOut) {
+		t.Fatalf("unexpected: %+v", got)
+	}
+	if seenPrompt != "edit me" {
+		t.Errorf("prompt = %q", seenPrompt)
+	}
+	if seenN != "1" {
+		t.Errorf("n = %q", seenN)
+	}
+	if len(seenImages) != 1 || string(seenImages[0]) != string(in) {
+		t.Errorf("image bytes mismatch: got %v", seenImages)
+	}
+	if string(seenMask) != string(mask) {
+		t.Errorf("mask bytes mismatch: got %q", seenMask)
+	}
+}
+
+func TestClient_Edit_4xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"error":"bad mask"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k", time.Second)
+	_, err := c.Edit(context.Background(), EditRequest{
+		Prompt: "x", N: 1,
+		Images:     [][]byte{[]byte("img")},
+		ImageMimes: []string{"image/png"},
+	})
+	if !errors.Is(err, Err4xx) {
+		t.Fatalf("err = %v want Err4xx", err)
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != 422 {
+		t.Fatalf("expected HTTPError 422, got %v", err)
+	}
+}
+```
+
+The new test imports `io` and `strings`. Update the import block at the top of `internal/upstream/client_test.go` to:
+
+```go
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/upstream/...`
+Expected: FAIL — `EditRequest` and `(*Client).Edit` undefined.
+
+- [ ] **Step 3: Implement multipart `Edit`**
+
+Replace the body of `internal/upstream/client.go` with:
+
+```go
+package upstream
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+var (
+	Err4xx     = errors.New("upstream: 4xx response")
+	Err5xx     = errors.New("upstream: 5xx response")
+	ErrTimeout = errors.New("upstream: timeout")
+)
+
+type HTTPError struct {
+	StatusCode int
+	Body       []byte
+	Wrapped    error
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("upstream http %d: %s", e.StatusCode, truncate(e.Body))
+}
+
+func (e *HTTPError) Unwrap() error { return e.Wrapped }
+
+func truncate(b []byte) string {
+	if len(b) > 200 {
+		return string(b[:200]) + "..."
+	}
+	return string(b)
+}
+
+type Client struct {
+	baseURL string
+	apiKey  string
+	hc      *http.Client
+}
+
+func New(baseURL, apiKey string, timeout time.Duration) *Client {
+	return &Client{
+		baseURL: baseURL,
+		apiKey:  apiKey,
+		hc:      &http.Client{Timeout: timeout},
+	}
+}
+
+type GenerateRequest struct {
+	Model        string `json:"model"`
+	Prompt       string `json:"prompt"`
+	N            int    `json:"n"`
+	Size         string `json:"size,omitempty"`
+	Quality      string `json:"quality,omitempty"`
+	Background   string `json:"background,omitempty"`
+	OutputFormat string `json:"output_format,omitempty"`
+}
+
+type EditRequest struct {
+	Model        string
+	Prompt       string
+	N            int
+	Size         string
+	Quality      string
+	Background   string
+	OutputFormat string
+	Images       [][]byte
+	ImageMimes   []string
+	Mask         []byte
+	MaskMime     string
+}
+
+type GenerateResponse struct {
+	Created int64
+	Images  [][]byte
+}
+
+type wireResponse struct {
+	Created int64 `json:"created"`
+	Data    []struct {
+		B64JSON string `json:"b64_json"`
+	} `json:"data"`
+}
+
+func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal: %w", err)
+	}
+	endpoint, err := url.JoinPath(c.baseURL, "/v1/images/generations")
+	if err != nil {
+		return nil, fmt.Errorf("join url: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	return c.do(httpReq)
+}
+
+func (c *Client) Edit(ctx context.Context, req EditRequest) (*GenerateResponse, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	writeField := func(name, value string) error {
+		if value == "" {
+			return nil
+		}
+		return mw.WriteField(name, value)
+	}
+	if err := writeField("model", req.Model); err != nil {
+		return nil, fmt.Errorf("write model: %w", err)
+	}
+	if err := mw.WriteField("prompt", req.Prompt); err != nil {
+		return nil, fmt.Errorf("write prompt: %w", err)
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+	if err := mw.WriteField("n", strconv.Itoa(req.N)); err != nil {
+		return nil, fmt.Errorf("write n: %w", err)
+	}
+	if err := writeField("size", req.Size); err != nil {
+		return nil, fmt.Errorf("write size: %w", err)
+	}
+	if err := writeField("quality", req.Quality); err != nil {
+		return nil, fmt.Errorf("write quality: %w", err)
+	}
+	if err := writeField("background", req.Background); err != nil {
+		return nil, fmt.Errorf("write background: %w", err)
+	}
+	if err := writeField("output_format", req.OutputFormat); err != nil {
+		return nil, fmt.Errorf("write output_format: %w", err)
+	}
+
+	for i, img := range req.Images {
+		mime := "image/png"
+		if i < len(req.ImageMimes) && req.ImageMimes[i] != "" {
+			mime = req.ImageMimes[i]
+		}
+		ext := extForMIME(mime)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image[]"; filename="image-%d.%s"`, i, ext))
+		h.Set("Content-Type", mime)
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, fmt.Errorf("part image %d: %w", i, err)
+		}
+		if _, err := pw.Write(img); err != nil {
+			return nil, fmt.Errorf("write image %d: %w", i, err)
+		}
+	}
+	if len(req.Mask) > 0 {
+		mime := req.MaskMime
+		if mime == "" {
+			mime = "image/png"
+		}
+		ext := extForMIME(mime)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="mask"; filename="mask.%s"`, ext))
+		h.Set("Content-Type", mime)
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, fmt.Errorf("part mask: %w", err)
+		}
+		if _, err := pw.Write(req.Mask); err != nil {
+			return nil, fmt.Errorf("write mask: %w", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, fmt.Errorf("close multipart: %w", err)
+	}
+
+	endpoint, err := url.JoinPath(c.baseURL, "/v1/images/edits")
+	if err != nil {
+		return nil, fmt.Errorf("join url: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	return c.do(httpReq)
+}
+
+func (c *Client) do(httpReq *http.Request) (*GenerateResponse, error) {
+	resp, err := c.hc.Do(httpReq)
+	if err != nil {
+		if isTimeout(err) {
+			return nil, fmt.Errorf("%w: %s", ErrTimeout, err.Error())
+		}
+		return nil, fmt.Errorf("upstream do: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(resp.Body)
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return decode(raw, resp.StatusCode)
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: raw, Wrapped: Err4xx}
+	default:
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: raw, Wrapped: Err5xx}
+	}
+}
+
+func decode(raw []byte, status int) (*GenerateResponse, error) {
+	var wire wireResponse
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, &HTTPError{StatusCode: status, Body: raw, Wrapped: fmt.Errorf("decode upstream: %w", err)}
+	}
+	out := &GenerateResponse{Created: wire.Created}
+	for i, item := range wire.Data {
+		decoded, err := base64.StdEncoding.DecodeString(item.B64JSON)
+		if err != nil {
+			return nil, fmt.Errorf("decode b64 #%d: %w", i, err)
+		}
+		out.Images = append(out.Images, decoded)
+	}
+	return out, nil
+}
+
+func extForMIME(mime string) string {
+	switch mime {
+	case "image/jpeg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	type timeoutErr interface{ Timeout() bool }
+	var te timeoutErr
+	if errors.As(err, &te) && te.Timeout() {
+		return true
+	}
+	return false
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/upstream/... -count=1 -v`
+Expected: PASS for both `TestClient_Generate_*` and `TestClient_Edit_*`.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/upstream/client.go internal/upstream/client_test.go
+git commit -m "feat(upstream): multipart Edit endpoint"
+```
+
+---
+
+### Task 4.3: Processor `Edit` path
+
+**Files:**
+- Modify: `internal/worker/processor.go`
+- Modify: `internal/worker/processor_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Replace `internal/worker/processor_test.go` with:
+
+```go
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+)
+
+type fakeTaskRepo struct {
+	get      *task.Task
+	getErr   error
+	running  task.TaskID
+	success  task.TaskID
+	failed   task.TaskID
+	resultJS []byte
+	errorJS  []byte
+}
+
+func (f *fakeTaskRepo) GetByID(_ context.Context, _ task.TaskID) (*task.Task, error) {
+	return f.get, f.getErr
+}
+func (f *fakeTaskRepo) UpdateRunning(_ context.Context, id task.TaskID, _ time.Time) error {
+	f.running = id
+	return nil
+}
+func (f *fakeTaskRepo) UpdateSuccess(_ context.Context, id task.TaskID, body []byte, _ time.Time) error {
+	f.success = id
+	f.resultJS = body
+	return nil
+}
+func (f *fakeTaskRepo) UpdateFailed(_ context.Context, id task.TaskID, body []byte, _ time.Time) error {
+	f.failed = id
+	f.errorJS = body
+	return nil
+}
+
+type fakeFileRepo struct {
+	inserted []*mysqlrepo.File
+}
+
+func (f *fakeFileRepo) Insert(_ context.Context, file *mysqlrepo.File) error {
+	f.inserted = append(f.inserted, file)
+	return nil
+}
+
+type fakeStore struct {
+	saved [][]byte
+}
+
+func (s *fakeStore) Save(_ context.Context, id task.FileID, ext string, content io.Reader) (string, int64, error) {
+	body, _ := io.ReadAll(content)
+	s.saved = append(s.saved, body)
+	return "/data/images/2026/05/29/" + string(id) + "." + ext, int64(len(body)), nil
+}
+
+type fakeUpstream struct {
+	resp      *upstream.GenerateResponse
+	err       error
+	errSeq    []error
+	calls     int
+	editResp  *upstream.GenerateResponse
+	editErr   error
+	editSeq   []error
+	editCalls int
+	editReq   upstream.EditRequest
+}
+
+func (u *fakeUpstream) Generate(_ context.Context, _ upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+	u.calls++
+	if len(u.errSeq) > 0 {
+		e := u.errSeq[0]
+		u.errSeq = u.errSeq[1:]
+		if e != nil {
+			return nil, e
+		}
+	} else if u.err != nil {
+		return nil, u.err
+	}
+	return u.resp, nil
+}
+
+func (u *fakeUpstream) Edit(_ context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
+	u.editCalls++
+	u.editReq = req
+	if len(u.editSeq) > 0 {
+		e := u.editSeq[0]
+		u.editSeq = u.editSeq[1:]
+		if e != nil {
+			return nil, e
+		}
+	} else if u.editErr != nil {
+		return nil, u.editErr
+	}
+	return u.editResp, nil
+}
+
+type fakeClock struct {
+	now   time.Time
+	slept []time.Duration
+}
+
+func (c *fakeClock) Now() time.Time { return c.now }
+func (c *fakeClock) Sleep(d time.Duration) {
+	c.slept = append(c.slept, d)
+	c.now = c.now.Add(d)
+}
+
+func newProcessor(t *testing.T, tr *fakeTaskRepo, fr *fakeFileRepo, st *fakeStore, up *fakeUpstream, clk *fakeClock) *Processor {
+	t.Helper()
+	return &Processor{
+		Tasks:         tr,
+		Files:         fr,
+		Store:         st,
+		Upstream:      up,
+		Clock:         clk,
+		FileURLPrefix: "https://h/v1/files",
+		MaxRetries:    2,
+		Backoffs:      []time.Duration{5 * time.Second, 30 * time.Second},
+	}
+}
+
+func TestProcessor_Success(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 2, "size": "1024x1024"})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 42, Images: [][]byte{
+		bytes.Repeat([]byte{0x01}, 8),
+		bytes.Repeat([]byte{0x02}, 16),
+	}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if tr.running != tk.ID || tr.success != tk.ID {
+		t.Fatalf("transitions missing: running=%q success=%q", tr.running, tr.success)
+	}
+	if len(fr.inserted) != 2 || len(st.saved) != 2 {
+		t.Fatalf("expected 2 files, got files=%d saves=%d", len(fr.inserted), len(st.saved))
+	}
+	if !strings.Contains(string(tr.resultJS), `"created":42`) ||
+		!strings.Contains(string(tr.resultJS), `"https://h/v1/files/`) {
+		t.Fatalf("result payload missing fields: %s", tr.resultJS)
+	}
+}
+
+func TestProcessor_4xxNoRetry(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{err: wrap4xx()}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process should swallow 4xx: %v", err)
+	}
+	if up.calls != 1 {
+		t.Errorf("must not retry 4xx, calls=%d", up.calls)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed, got %+v", tr)
+	}
+	if !strings.Contains(string(tr.errorJS), `"upstream_error"`) {
+		t.Fatalf("error payload: %s", tr.errorJS)
+	}
+}
+
+func TestProcessor_5xxRetriesThenFails(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
+	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{errSeq: []error{wrap5xx(), wrap5xx(), wrap5xx()}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if up.calls != 3 {
+		t.Errorf("expected 1 attempt + 2 retries, got %d", up.calls)
+	}
+	if len(clk.slept) != 2 || clk.slept[0] != 5*time.Second || clk.slept[1] != 30*time.Second {
+		t.Errorf("backoff sequence: %v", clk.slept)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed")
+	}
+}
+
+func TestProcessor_GetByIDError(t *testing.T) {
+	tr := &fakeTaskRepo{getErr: errors.New("db down")}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, &fakeUpstream{}, clk)
+	if err := p.Process(context.Background(), "img_x"); err == nil {
+		t.Fatal("expected error from GetByID")
+	}
+}
+
+func TestProcessor_Edit_Success(t *testing.T) {
+	in := []byte("INPUT-1")
+	mask := []byte("MASKBYTES")
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "gpt-image-2",
+		"prompt":      "edit me",
+		"n":           1,
+		"size":        "1024x1024",
+		"images":      []string{base64.StdEncoding.EncodeToString(in)},
+		"image_mimes": []string{"image/png"},
+		"mask":        base64.StdEncoding.EncodeToString(mask),
+		"mask_mime":   "image/png",
+	})
+	tk := &task.Task{ID: "img_e", Type: task.TypeEdit, RequestPayload: payload, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	up := &fakeUpstream{editResp: &upstream.GenerateResponse{Created: 99, Images: [][]byte{[]byte("OUT-1")}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if up.editCalls != 1 || up.calls != 0 {
+		t.Errorf("expected edit only, generate=%d edit=%d", up.calls, up.editCalls)
+	}
+	if tr.running != tk.ID || tr.success != tk.ID {
+		t.Fatalf("transitions missing: running=%q success=%q", tr.running, tr.success)
+	}
+	if len(fr.inserted) != 1 || len(st.saved) != 1 || string(st.saved[0]) != "OUT-1" {
+		t.Errorf("file persistence failed: files=%d saves=%v", len(fr.inserted), st.saved)
+	}
+	if len(up.editReq.Images) != 1 || string(up.editReq.Images[0]) != string(in) {
+		t.Errorf("decoded images mismatch: %v", up.editReq.Images)
+	}
+	if string(up.editReq.Mask) != string(mask) {
+		t.Errorf("decoded mask mismatch: %q", up.editReq.Mask)
+	}
+	if !strings.Contains(string(tr.resultJS), `"created":99`) {
+		t.Errorf("result payload: %s", tr.resultJS)
+	}
+}
+
+func TestProcessor_Edit_4xxNoRetry(t *testing.T) {
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "gpt-image-2",
+		"prompt":      "edit me",
+		"n":           1,
+		"size":        "1024x1024",
+		"images":      []string{base64.StdEncoding.EncodeToString([]byte("IN"))},
+		"image_mimes": []string{"image/png"},
+	})
+	tk := &task.Task{ID: "img_e", Type: task.TypeEdit, RequestPayload: payload}
+	tr := &fakeTaskRepo{get: tk}
+	up := &fakeUpstream{editErr: wrap4xx()}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process should swallow 4xx: %v", err)
+	}
+	if up.editCalls != 1 {
+		t.Errorf("must not retry 4xx, edit calls=%d", up.editCalls)
+	}
+	if tr.failed != tk.ID {
+		t.Fatalf("expected UpdateFailed")
+	}
+}
+
+func wrap4xx() error {
+	return &upstream.HTTPError{StatusCode: 400, Body: []byte("bad"), Wrapped: upstream.Err4xx}
+}
+
+func wrap5xx() error {
+	return &upstream.HTTPError{StatusCode: 502, Body: []byte("oops"), Wrapped: upstream.Err5xx}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/worker/... -count=1`
+Expected: FAIL — `(*Client).Edit` not part of `upstreamClient` interface; `editPayload` types absent.
+
+- [ ] **Step 3: Implement processor branching + edit path**
+
+Replace `internal/worker/processor.go` with:
+
+```go
+package worker
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+)
+
+type taskRepo interface {
+	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+	UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error
+	UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error
+	UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error
+}
+
+type fileRepo interface {
+	Insert(ctx context.Context, f *mysqlrepo.File) error
+}
+
+type localStore interface {
+	Save(ctx context.Context, fileID task.FileID, ext string, content io.Reader) (string, int64, error)
+}
+
+type upstreamClient interface {
+	Generate(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error)
+	Edit(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error)
+}
+
+type Clock interface {
+	Now() time.Time
+	Sleep(d time.Duration)
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time        { return time.Now() }
+func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
+
+type Processor struct {
+	Tasks         taskRepo
+	Files         fileRepo
+	Store         localStore
+	Upstream      upstreamClient
+	Clock         Clock
+	FileURLPrefix string
+	MaxRetries    int
+	Backoffs      []time.Duration
+}
+
+func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamClient, fileURLPrefix string) *Processor {
+	return &Processor{
+		Tasks:         tasks,
+		Files:         files,
+		Store:         store,
+		Upstream:      up,
+		Clock:         realClock{},
+		FileURLPrefix: fileURLPrefix,
+		MaxRetries:    2,
+		Backoffs:      []time.Duration{5 * time.Second, 30 * time.Second},
+	}
+}
+
+type editPayload struct {
+	Model        string   `json:"model"`
+	Prompt       string   `json:"prompt"`
+	N            int      `json:"n"`
+	Size         string   `json:"size,omitempty"`
+	Quality      string   `json:"quality,omitempty"`
+	Background   string   `json:"background,omitempty"`
+	OutputFormat string   `json:"output_format,omitempty"`
+	Images       []string `json:"images"`
+	ImageMimes   []string `json:"image_mimes"`
+	Mask         string   `json:"mask,omitempty"`
+	MaskMime     string   `json:"mask_mime,omitempty"`
+}
+
+func (p *Processor) Process(ctx context.Context, id task.TaskID) error {
+	t, err := p.Tasks.GetByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("get task: %w", err)
+	}
+	if err := p.Tasks.UpdateRunning(ctx, t.ID, p.Clock.Now()); err != nil {
+		return fmt.Errorf("mark running: %w", err)
+	}
+	switch t.Type {
+	case task.TypeEdit:
+		return p.processEdit(ctx, t)
+	default:
+		return p.processGeneration(ctx, t)
+	}
+}
+
+func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
+	var req upstream.GenerateRequest
+	if err := json.Unmarshal(t.RequestPayload, &req); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"type": "invalid_request_error", "code": "invalid_request",
+				"message": "stored request payload is invalid: " + err.Error(),
+			},
+		})
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+
+	resp, err := p.callWithRetry(ctx, req)
+	if err != nil {
+		body := buildErrorPayload(err)
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	return p.persistResult(ctx, t.ID, req.OutputFormat, resp)
+}
+
+func (p *Processor) processEdit(ctx context.Context, t *task.Task) error {
+	var ep editPayload
+	if err := json.Unmarshal(t.RequestPayload, &ep); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"type": "invalid_request_error", "code": "invalid_request",
+				"message": "stored request payload is invalid: " + err.Error(),
+			},
+		})
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	if ep.N == 0 {
+		ep.N = 1
+	}
+	images := make([][]byte, 0, len(ep.Images))
+	for i, b64 := range ep.Images {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "invalid_request_error", "code": "invalid_request",
+					"message": fmt.Sprintf("decode image #%d: %s", i, err.Error()),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		images = append(images, decoded)
+	}
+	var mask []byte
+	if ep.Mask != "" {
+		decoded, err := base64.StdEncoding.DecodeString(ep.Mask)
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "invalid_request_error", "code": "invalid_request",
+					"message": "decode mask: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		mask = decoded
+	}
+
+	req := upstream.EditRequest{
+		Model: ep.Model, Prompt: ep.Prompt, N: ep.N, Size: ep.Size,
+		Quality: ep.Quality, Background: ep.Background, OutputFormat: ep.OutputFormat,
+		Images: images, ImageMimes: ep.ImageMimes, Mask: mask, MaskMime: ep.MaskMime,
+	}
+	resp, err := p.callEditWithRetry(ctx, req)
+	if err != nil {
+		body := buildErrorPayload(err)
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	return p.persistResult(ctx, t.ID, ep.OutputFormat, resp)
+}
+
+func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outputFormat string, resp *upstream.GenerateResponse) error {
+	data := make([]map[string]any, 0, len(resp.Images))
+	for i, img := range resp.Images {
+		fid := task.NewFileID()
+		ext := pickExt(outputFormat)
+		path, size, err := p.Store.Save(ctx, fid, ext, bytesReader(img))
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to persist image: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, taskID, body, p.Clock.Now())
+			return nil
+		}
+		if err := p.Files.Insert(ctx, &mysqlrepo.File{
+			FileID:      fid,
+			TaskID:      taskID,
+			IndexInTask: i,
+			LocalPath:   path,
+			MimeType:    mimeFor(ext),
+			SizeBytes:   size,
+			CreatedAt:   p.Clock.Now(),
+		}); err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to record file: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, taskID, body, p.Clock.Now())
+			return nil
+		}
+		data = append(data, map[string]any{"url": p.FileURLPrefix + "/" + string(fid)})
+	}
+	resultJSON, _ := json.Marshal(map[string]any{
+		"created": resp.Created,
+		"data":    data,
+	})
+	return p.Tasks.UpdateSuccess(ctx, taskID, resultJSON, p.Clock.Now())
+}
+
+func (p *Processor) callWithRetry(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+	var lastErr error
+	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
+		resp, err := p.Upstream.Generate(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if errors.Is(err, upstream.Err4xx) {
+			return nil, err
+		}
+		if !errors.Is(err, upstream.Err5xx) && !errors.Is(err, upstream.ErrTimeout) {
+			return nil, err
+		}
+		if attempt >= p.MaxRetries {
+			break
+		}
+		wait := p.Backoffs[minInt(attempt, len(p.Backoffs)-1)]
+		p.Clock.Sleep(wait)
+	}
+	return nil, lastErr
+}
+
+func (p *Processor) callEditWithRetry(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
+	var lastErr error
+	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
+		resp, err := p.Upstream.Edit(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if errors.Is(err, upstream.Err4xx) {
+			return nil, err
+		}
+		if !errors.Is(err, upstream.Err5xx) && !errors.Is(err, upstream.ErrTimeout) {
+			return nil, err
+		}
+		if attempt >= p.MaxRetries {
+			break
+		}
+		wait := p.Backoffs[minInt(attempt, len(p.Backoffs)-1)]
+		p.Clock.Sleep(wait)
+	}
+	return nil, lastErr
+}
+
+func buildErrorPayload(err error) []byte {
+	typeStr := "server_error"
+	code := "upstream_error"
+	if errors.Is(err, upstream.Err4xx) {
+		typeStr = "invalid_request_error"
+	}
+	if errors.Is(err, upstream.ErrTimeout) {
+		code = "upstream_timeout"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    typeStr,
+			"code":    code,
+			"message": err.Error(),
+		},
+	})
+	return body
+}
+
+func pickExt(out string) string {
+	switch out {
+	case "jpeg", "jpg":
+		return "jpg"
+	case "webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func mimeFor(ext string) string {
+	switch ext {
+	case "jpg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/worker/... -count=1 -v`
+Expected: PASS — generation tests still pass and the two new edit tests pass.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/worker/processor.go internal/worker/processor_test.go
+git commit -m "feat(worker): edit task type processing"
+```
+
+---
+
+### Task 4.4: Edit HTTP handler
+
+**Files:**
+- Create: `internal/api/handler_edit.go`
+- Create: `internal/api/handler_edit_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/api/handler_edit_test.go`:
+
+```go
+package api
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"strings"
+	"testing"
+
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+// pngBytes is a minimal valid PNG (1x1 transparent) so http.DetectContentType
+// returns "image/png". The IHDR + IDAT + IEND layout is intentionally minimal.
+var pngBytes = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+	0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+	0x42, 0x60, 0x82,
+}
+
+func writeImagePart(t *testing.T, mw *multipart.Writer, field, filename, ct string, data []byte) {
+	t.Helper()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", `form-data; name="`+field+`"; filename="`+filename+`"`)
+	h.Set("Content-Type", ct)
+	pw, err := mw.CreatePart(h)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	if _, err := pw.Write(data); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+}
+
+func TestEditHandler_OK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_e", Status: task.StatusPending}}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("model", "gpt-image-2"); err != nil {
+		t.Fatalf("model: %v", err)
+	}
+	if err := mw.WriteField("prompt", "make it shiny"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	if err := mw.WriteField("n", "1"); err != nil {
+		t.Fatalf("n: %v", err)
+	}
+	if err := mw.WriteField("size", "1024x1024"); err != nil {
+		t.Fatalf("size: %v", err)
+	}
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	writeImagePart(t, mw, "mask", "m.png", "image/png", pngBytes)
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Callback-Url", "https://hook.example.com/cb")
+	req.Header.Set("X-Callback-Secret", "shh")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != 202 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"task_id":"img_e"`) {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+	if svc.gotReq.Type != task.TypeEdit {
+		t.Errorf("type wrong: %v", svc.gotReq.Type)
+	}
+	if svc.gotReq.APIKeyID != 11 {
+		t.Errorf("api key id not propagated: %+v", svc.gotReq)
+	}
+	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
+		t.Errorf("callback not propagated: %+v", svc.gotReq)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(svc.gotReq.RequestPayload, &got); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	images, ok := got["images"].([]any)
+	if !ok || len(images) != 1 {
+		t.Fatalf("images = %v", got["images"])
+	}
+	decoded, err := base64.StdEncoding.DecodeString(images[0].(string))
+	if err != nil {
+		t.Fatalf("b64 decode: %v", err)
+	}
+	if !bytes.Equal(decoded, pngBytes) {
+		t.Fatalf("image bytes round-trip mismatch")
+	}
+	if got["mask"].(string) == "" {
+		t.Errorf("mask missing in payload")
+	}
+	if mimes, _ := got["image_mimes"].([]any); len(mimes) != 1 || mimes[0].(string) != "image/png" {
+		t.Errorf("image_mimes = %v", got["image_mimes"])
+	}
+	if got["mask_mime"].(string) != "image/png" {
+		t.Errorf("mask_mime = %v", got["mask_mime"])
+	}
+}
+
+func TestEditHandler_RejectsMissingPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("model", "gpt-image-2")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_prompt") {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+}
+
+func TestEditHandler_RejectsBadMime(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("prompt", "x")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.txt", "text/plain", []byte("not an image"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_image_type") {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/api/... -run TestEditHandler -count=1`
+Expected: FAIL — `EditHandler` undefined.
+
+- [ ] **Step 3: Implement `internal/api/handler_edit.go`**
+
+```go
+package api
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/baixuejie/image-2/internal/apperr"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	editMaxImages       = 10
+	editMaxBytesPerFile = 10 << 20 // 10 MiB
+	editMaxMemory       = 64 << 20 // 64 MiB
+)
+
+var allowedEditMIMEs = map[string]struct{}{
+	"image/png":  {},
+	"image/jpeg": {},
+	"image/webp": {},
+}
+
+func EditHandler(svc TaskService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := c.Request.ParseMultipartForm(editMaxMemory); err != nil {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed multipart body.", ""))
+			return
+		}
+		form := c.Request.MultipartForm
+		if form == nil {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed multipart body.", ""))
+			return
+		}
+
+		prompt := c.PostForm("prompt")
+		if prompt == "" {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is required.", "prompt"))
+			return
+		}
+		if len(prompt) > 4000 {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is too long.", "prompt"))
+			return
+		}
+
+		n := 1
+		if v := c.PostForm("n"); v != "" {
+			parsed, err := strconv.Atoi(v)
+			if err != nil || parsed < 1 || parsed > 10 {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_n", "n must be in [1,10].", "n"))
+				return
+			}
+			n = parsed
+		}
+
+		size := c.PostForm("size")
+		if size == "" {
+			size = "1024x1024"
+		}
+		if _, ok := allowedSizes[size]; !ok {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_size", "size not supported.", "size"))
+			return
+		}
+
+		files := form.File["image"]
+		if len(files) == 0 || len(files) > editMaxImages {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "image must contain 1-10 files.", "image"))
+			return
+		}
+
+		imageBytes := make([][]byte, 0, len(files))
+		imageMIMEs := make([]string, 0, len(files))
+		for _, fh := range files {
+			if fh.Size > editMaxBytesPerFile {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "image exceeds 10MB.", "image"))
+				return
+			}
+			f, err := fh.Open()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "failed to open image.", "image"))
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "failed to read image.", "image"))
+				return
+			}
+			head := data
+			if len(head) > 512 {
+				head = head[:512]
+			}
+			sniffed := http.DetectContentType(head)
+			if _, ok := allowedEditMIMEs[sniffed]; !ok {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image_type", "image content-type not supported.", "image"))
+				return
+			}
+			declared := fh.Header.Get("Content-Type")
+			if declared != "" && declared != sniffed {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image_type", "image content-type mismatches actual bytes.", "image"))
+				return
+			}
+			imageBytes = append(imageBytes, data)
+			imageMIMEs = append(imageMIMEs, sniffed)
+		}
+
+		var maskB64 string
+		var maskMIME string
+		if maskFiles := form.File["mask"]; len(maskFiles) > 0 {
+			mh := maskFiles[0]
+			if mh.Size > editMaxBytesPerFile {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "mask exceeds 10MB.", "mask"))
+				return
+			}
+			f, err := mh.Open()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "failed to open mask.", "mask"))
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "failed to read mask.", "mask"))
+				return
+			}
+			head := data
+			if len(head) > 512 {
+				head = head[:512]
+			}
+			sniffed := http.DetectContentType(head)
+			if _, ok := allowedEditMIMEs[sniffed]; !ok {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask_type", "mask content-type not supported.", "mask"))
+				return
+			}
+			declared := mh.Header.Get("Content-Type")
+			if declared != "" && declared != sniffed {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask_type", "mask content-type mismatches actual bytes.", "mask"))
+				return
+			}
+			maskB64 = base64.StdEncoding.EncodeToString(data)
+			maskMIME = sniffed
+		}
+
+		b64Images := make([]string, 0, len(imageBytes))
+		for _, b := range imageBytes {
+			b64Images = append(b64Images, base64.StdEncoding.EncodeToString(b))
+		}
+
+		payload := map[string]any{
+			"model":         c.PostForm("model"),
+			"prompt":        prompt,
+			"n":             n,
+			"size":          size,
+			"quality":       c.PostForm("quality"),
+			"background":    c.PostForm("background"),
+			"output_format": c.PostForm("output_format"),
+			"images":        b64Images,
+			"image_mimes":   imageMIMEs,
+			"mask":          maskB64,
+			"mask_mime":     maskMIME,
+		}
+		raw, _ := json.Marshal(payload)
+
+		k, _ := APIKeyFromContext(c)
+		t, err := svc.CreateTask(c.Request.Context(), task.CreateRequest{
+			APIKeyID:       k.ID,
+			Type:           task.TypeEdit,
+			RequestPayload: raw,
+			CallbackURL:    c.GetHeader("X-Callback-Url"),
+			CallbackSecret: c.GetHeader("X-Callback-Secret"),
+		})
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to create task.", ""))
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+	}
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/api/... -run TestEditHandler -count=1 -v`
+Expected: PASS for all three edit handler subtests, and the existing api tests still pass.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/api/handler_edit.go internal/api/handler_edit_test.go
+git commit -m "feat(api): POST /v1/images/edits"
+```
+
+---
+
+### Task 4.5: Reaper (XAUTOCLAIM PEL recovery)
+
+**Files:**
+- Create: `internal/queue/reaper.go`
+- Create: `internal/queue/reaper_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/queue/reaper_test.go`:
+
+```go
+package queue
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestReaper_ClaimOnceReclaimsIdle(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	ctx := context.Background()
+
+	if err := rdb.XGroupCreateMkStream(ctx, "image:queue", "workers", "$").Err(); err != nil {
+		t.Fatalf("xgroup: %v", err)
+	}
+	if _, err := rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: "image:queue",
+		Values: map[string]any{"task_id": "img_stuck"},
+	}).Result(); err != nil {
+		t.Fatalf("xadd: %v", err)
+	}
+	streams, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group:    "workers",
+		Consumer: "dead-worker",
+		Streams:  []string{"image:queue", ">"},
+		Count:    1,
+	}).Result()
+	if err != nil {
+		t.Fatalf("xreadgroup: %v", err)
+	}
+	if len(streams) == 0 || len(streams[0].Messages) == 0 {
+		t.Fatalf("dead-worker did not receive entry")
+	}
+
+	// Advance idle time past min-idle so XAUTOCLAIM picks it up.
+	mr.FastForward(20 * time.Minute)
+
+	r := NewReaper(rdb, "image:queue", "workers", "reaper", 15*time.Minute)
+	msgIDs, taskIDs, err := r.ClaimOnce(ctx, 10)
+	if err != nil {
+		t.Fatalf("claim once: %v", err)
+	}
+	if len(msgIDs) != 1 || len(taskIDs) != 1 {
+		t.Fatalf("expected 1 reclaim, got msgs=%v tasks=%v", msgIDs, taskIDs)
+	}
+	if taskIDs[0] != "img_stuck" {
+		t.Errorf("task = %q want img_stuck", taskIDs[0])
+	}
+	if msgIDs[0] == "" {
+		t.Errorf("empty msg id")
+	}
+}
+
+func TestReaper_RunStopsOnContext(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	if err := rdb.XGroupCreateMkStream(context.Background(), "image:queue", "workers", "$").Err(); err != nil {
+		t.Fatalf("xgroup: %v", err)
+	}
+
+	r := NewReaper(rdb, "image:queue", "workers", "reaper", 15*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Run(ctx, 10*time.Millisecond, func(_ context.Context, _, _ string) error { return nil })
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("run returned err: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop after ctx cancel")
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/queue/... -run TestReaper -count=1`
+Expected: FAIL — `Reaper`, `NewReaper`, `(*Reaper).ClaimOnce`, `(*Reaper).Run` undefined.
+
+- [ ] **Step 3: Implement `internal/queue/reaper.go`**
+
+```go
+package queue
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type Reaper struct {
+	rdb     *redis.Client
+	stream  string
+	group   string
+	claimer string
+	minIdle time.Duration
+}
+
+func NewReaper(rdb *redis.Client, stream, group, claimer string, minIdle time.Duration) *Reaper {
+	return &Reaper{rdb: rdb, stream: stream, group: group, claimer: claimer, minIdle: minIdle}
+}
+
+// ClaimOnce performs a single XAUTOCLAIM call and returns parallel slices of
+// message IDs and decoded task_id values.
+func (r *Reaper) ClaimOnce(ctx context.Context, count int64) ([]string, []string, error) {
+	msgs, _, err := r.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+		Stream:   r.stream,
+		Group:    r.group,
+		Consumer: r.claimer,
+		MinIdle:  r.minIdle,
+		Start:    "0-0",
+		Count:    count,
+	}).Result()
+	if err != nil {
+		return nil, nil, err
+	}
+	msgIDs := make([]string, 0, len(msgs))
+	taskIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		tid, _ := m.Values["task_id"].(string)
+		msgIDs = append(msgIDs, m.ID)
+		taskIDs = append(taskIDs, tid)
+	}
+	return msgIDs, taskIDs, nil
+}
+
+// Run loops on `interval`, calling handler(msgID, taskID) for every reclaimed
+// PEL entry. The handler is responsible for XACK'ing on success; entries left
+// unacked stay in the PEL and will be picked up on the next tick.
+func (r *Reaper) Run(ctx context.Context, interval time.Duration, handler func(ctx context.Context, msgID, taskID string) error) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			msgIDs, taskIDs, err := r.ClaimOnce(ctx, 100)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil
+				}
+				continue
+			}
+			for i := range msgIDs {
+				_ = handler(ctx, msgIDs[i], taskIDs[i])
+			}
+		}
+	}
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/queue/... -run TestReaper -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/queue/reaper.go internal/queue/reaper_test.go
+git commit -m "feat(queue): reaper with XAUTOCLAIM"
+```
+
+---
+
+### Task 4.6: Reaper handler + boot recovery
+
+**Files:**
+- Create: `internal/worker/recovery.go`
+- Create: `internal/worker/recovery_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/worker/recovery_test.go`:
+
+```go
+package worker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/baixuejie/image-2/internal/queue"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+type fakeRecoveryRepo struct {
+	mu       sync.Mutex
+	retries  map[task.TaskID]int
+	failed   map[task.TaskID][]byte
+	missing  map[task.TaskID]bool
+	listResp []task.TaskID
+}
+
+func newFakeRecoveryRepo() *fakeRecoveryRepo {
+	return &fakeRecoveryRepo{
+		retries: map[task.TaskID]int{},
+		failed:  map[task.TaskID][]byte{},
+		missing: map[task.TaskID]bool{},
+	}
+}
+
+func (f *fakeRecoveryRepo) IncrementRetry(_ context.Context, id task.TaskID) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.missing[id] {
+		return 0, mysqlrepo.ErrTaskNotFound
+	}
+	f.retries[id]++
+	return f.retries[id], nil
+}
+
+func (f *fakeRecoveryRepo) UpdateFailed(_ context.Context, id task.TaskID, body []byte, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failed[id] = append([]byte(nil), body...)
+	return nil
+}
+
+func (f *fakeRecoveryRepo) ListPendingOrRunningSince(_ context.Context, _ time.Time) ([]task.TaskID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]task.TaskID, len(f.listResp))
+	copy(out, f.listResp)
+	return out, nil
+}
+
+type fakeProducer struct {
+	mu        sync.Mutex
+	published []string
+	err       error
+}
+
+func (p *fakeProducer) Publish(_ context.Context, taskID string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return "", p.err
+	}
+	p.published = append(p.published, taskID)
+	return "1-0", nil
+}
+
+func (p *fakeProducer) snapshot() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.published))
+	copy(out, p.published)
+	return out
+}
+
+type spyAcker struct {
+	mu   sync.Mutex
+	acks [][]string
+}
+
+func (s *spyAcker) XAck(_ context.Context, stream, group string, ids ...string) *redis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := append([]string{stream, group}, ids...)
+	s.acks = append(s.acks, entry)
+	cmd := redis.NewIntCmd(context.Background())
+	cmd.SetVal(int64(len(ids)))
+	return cmd
+}
+
+func (s *spyAcker) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.acks)
+}
+
+type queuedClaim struct {
+	msgIDs  []string
+	taskIDs []string
+}
+
+type fakeClaimer struct {
+	mu     sync.Mutex
+	queue  []queuedClaim
+	calls  int
+	errOn  int
+	errVal error
+}
+
+func (c *fakeClaimer) ClaimOnce(_ context.Context, _ int64) ([]string, []string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.errOn > 0 && c.calls == c.errOn {
+		return nil, nil, c.errVal
+	}
+	if len(c.queue) == 0 {
+		return nil, nil, nil
+	}
+	q := c.queue[0]
+	c.queue = c.queue[1:]
+	return q.msgIDs, q.taskIDs, nil
+}
+
+func TestReaperHandler_RepublishesUnderBudget(t *testing.T) {
+	repo := newFakeRecoveryRepo()
+	prod := &fakeProducer{}
+	ack := &spyAcker{}
+
+	h := ReaperHandler(repo, ack, prod, "image:queue", "workers", 3)
+	if err := h(context.Background(), "1-0", "img_under"); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if got := prod.snapshot(); len(got) != 1 || got[0] != "img_under" {
+		t.Errorf("publisher = %v want [img_under]", got)
+	}
+	if ack.count() != 1 {
+		t.Errorf("xack count = %d want 1", ack.count())
+	}
+	if len(repo.failed) != 0 {
+		t.Errorf("UpdateFailed should not be called: %v", repo.failed)
+	}
+}
+
+func TestReaperHandler_FailsAtBudget(t *testing.T) {
+	repo := newFakeRecoveryRepo()
+	repo.retries["img_over"] = 3 // next IncrementRetry returns 4
+	prod := &fakeProducer{}
+	ack := &spyAcker{}
+
+	h := ReaperHandler(repo, ack, prod, "image:queue", "workers", 3)
+	if err := h(context.Background(), "2-0", "img_over"); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if got := prod.snapshot(); len(got) != 0 {
+		t.Errorf("publisher should not fire over budget: %v", got)
+	}
+	if ack.count() != 1 {
+		t.Errorf("xack count = %d want 1", ack.count())
+	}
+	body, ok := repo.failed[task.TaskID("img_over")]
+	if !ok {
+		t.Fatalf("UpdateFailed not called; got %v", repo.failed)
+	}
+	if !bytes.Contains(body, []byte("retry_budget_exceeded")) {
+		t.Errorf("error body missing code: %s", body)
+	}
+}
+
+func TestReaperHandler_DropsMissingTask(t *testing.T) {
+	repo := newFakeRecoveryRepo()
+	repo.missing[task.TaskID("img_gone")] = true
+	prod := &fakeProducer{}
+	ack := &spyAcker{}
+
+	h := ReaperHandler(repo, ack, prod, "image:queue", "workers", 3)
+	if err := h(context.Background(), "3-0", "img_gone"); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if got := prod.snapshot(); len(got) != 0 {
+		t.Errorf("publisher should not fire on missing: %v", got)
+	}
+	if ack.count() != 1 {
+		t.Errorf("xack count = %d want 1", ack.count())
+	}
+	if len(repo.failed) != 0 {
+		t.Errorf("UpdateFailed should not be called: %v", repo.failed)
+	}
+}
+
+type errRepo struct{ fakeRecoveryRepo }
+
+func (e *errRepo) IncrementRetry(_ context.Context, _ task.TaskID) (int, error) {
+	return 0, errors.New("db kaboom")
+}
+
+func TestReaperHandler_SkipsAckOnIncrementError(t *testing.T) {
+	repo := &errRepo{fakeRecoveryRepo: *newFakeRecoveryRepo()}
+	prod := &fakeProducer{}
+	ack := &spyAcker{}
+
+	h := ReaperHandler(repo, ack, prod, "image:queue", "workers", 3)
+	err := h(context.Background(), "4-0", "img_x")
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if ack.count() != 0 {
+		t.Errorf("xack count = %d want 0 (must leave PEL)", ack.count())
+	}
+	if got := prod.snapshot(); len(got) != 0 {
+		t.Errorf("publisher should not fire: %v", got)
+	}
+}
+
+func TestBootRecover_StopsAfterEmptyDrain(t *testing.T) {
+	repo := newFakeRecoveryRepo()
+	prod := &fakeProducer{}
+	ack := &spyAcker{}
+	claim := &fakeClaimer{queue: []queuedClaim{
+		{msgIDs: []string{"a-0"}, taskIDs: []string{"img_drain"}},
+	}}
+
+	calls := 0
+	handler := func(_ context.Context, msgID, taskID string) error {
+		calls++
+		return nil
+	}
+	if err := BootRecover(context.Background(), ack, repo, prod, claim, "image:queue", "workers", time.Now().Add(-time.Hour), handler); err != nil {
+		t.Fatalf("boot recover: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("handler calls = %d want 1", calls)
+	}
+	if claim.calls < 2 {
+		t.Errorf("claimer calls = %d want >=2 (drain + empty)", claim.calls)
+	}
+}
+
+func TestBootRecover_ReclaimsAndReconciles(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	ctx := context.Background()
+
+	if err := rdb.XGroupCreateMkStream(ctx, "image:queue", "workers", "$").Err(); err != nil {
+		t.Fatalf("xgroup: %v", err)
+	}
+	if _, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: "image:queue", Values: map[string]any{"task_id": "img_a"}}).Result(); err != nil {
+		t.Fatalf("xadd a: %v", err)
+	}
+	if _, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: "image:queue", Values: map[string]any{"task_id": "img_b"}}).Result(); err != nil {
+		t.Fatalf("xadd b: %v", err)
+	}
+	if _, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group:    "workers",
+		Consumer: "dead-worker",
+		Streams:  []string{"image:queue", ">"},
+		Count:    10,
+	}).Result(); err != nil {
+		t.Fatalf("xreadgroup: %v", err)
+	}
+
+	repo := newFakeRecoveryRepo()
+	repo.listResp = []task.TaskID{task.TaskID("img_extra")}
+	prod := &fakeProducer{}
+
+	claimer := queue.NewReaper(rdb, "image:queue", "workers", "boot-recover", 0)
+	handler := ReaperHandler(repo, rdb, prod, "image:queue", "workers", 3)
+
+	if err := BootRecover(ctx, rdb, repo, prod, claimer, "image:queue", "workers", time.Now().Add(-24*time.Hour), handler); err != nil {
+		t.Fatalf("boot recover: %v", err)
+	}
+
+	got := prod.snapshot()
+	want := map[string]bool{"img_a": false, "img_b": false, "img_extra": false}
+	for _, id := range got {
+		if _, ok := want[id]; ok {
+			want[id] = true
+		}
+	}
+	for id, seen := range want {
+		if !seen {
+			t.Errorf("expected republish of %s; published=%v", id, got)
+		}
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/worker/... -run TestReaperHandler -count=1`
+Expected: FAIL — `ReaperHandler` and `BootRecover` undefined.
+
+- [ ] **Step 3: Implement `internal/worker/recovery.go`**
+
+```go
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/redis/go-redis/v9"
+)
+
+type recoveryRepo interface {
+	IncrementRetry(ctx context.Context, id task.TaskID) (int, error)
+	UpdateFailed(ctx context.Context, id task.TaskID, body []byte, finishedAt time.Time) error
+	ListPendingOrRunningSince(ctx context.Context, since time.Time) ([]task.TaskID, error)
+}
+
+type redisAcker interface {
+	XAck(ctx context.Context, stream, group string, ids ...string) *redis.IntCmd
+}
+
+type publisher interface {
+	Publish(ctx context.Context, taskID string) (string, error)
+}
+
+type claimer interface {
+	ClaimOnce(ctx context.Context, count int64) (msgIDs, taskIDs []string, err error)
+}
+
+// ReaperHandler returns a handler suitable for queue.Reaper.Run that:
+//   - bumps retry_count on each reclaimed PEL entry,
+//   - if retry_count > maxRetries, marks the task FAILED and XACKs (drops),
+//   - otherwise republishes via prod and XACKs.
+//
+// IncrementRetry returning ErrTaskNotFound means the task row is gone, so the
+// PEL entry is XACKed and dropped. Any other error is returned without XACK so
+// the entry stays in the PEL for the next tick.
+func ReaperHandler(tasks recoveryRepo, rdb redisAcker, prod publisher, stream, group string, maxRetries int) func(ctx context.Context, msgID, taskID string) error {
+	return func(ctx context.Context, msgID, taskID string) error {
+		if taskID == "" {
+			_ = rdb.XAck(ctx, stream, group, msgID).Err()
+			return nil
+		}
+		newCount, err := tasks.IncrementRetry(ctx, task.TaskID(taskID))
+		if err != nil {
+			if errors.Is(err, mysqlrepo.ErrTaskNotFound) {
+				_ = rdb.XAck(ctx, stream, group, msgID).Err()
+				return nil
+			}
+			return fmt.Errorf("increment retry: %w", err)
+		}
+		if newCount > maxRetries {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type":    "server_error",
+					"code":    "retry_budget_exceeded",
+					"message": fmt.Sprintf("retry budget exceeded after %d attempts", newCount),
+				},
+			})
+			_ = tasks.UpdateFailed(ctx, task.TaskID(taskID), body, time.Now())
+			_ = rdb.XAck(ctx, stream, group, msgID).Err()
+			return nil
+		}
+		if _, err := prod.Publish(ctx, taskID); err != nil {
+			return fmt.Errorf("republish: %w", err)
+		}
+		_ = rdb.XAck(ctx, stream, group, msgID).Err()
+		return nil
+	}
+}
+
+// BootRecover runs once at process start. It drains the PEL via repeated
+// XAUTOCLAIM (min-idle = 0) calling handler for each entry, then reconciles
+// MySQL pending/running tasks created since `since` by re-publishing them
+// to the stream. The 100-iteration cap is a safety net; in practice
+// XAUTOCLAIM 0 0 returns everything within a few calls.
+func BootRecover(ctx context.Context, rdb redisAcker, tasks recoveryRepo, prod publisher, claim claimer, stream, group string, since time.Time, handler func(ctx context.Context, msgID, taskID string) error) error {
+	for i := 0; i < 100; i++ {
+		msgIDs, taskIDs, err := claim.ClaimOnce(ctx, 100)
+		if err != nil {
+			return fmt.Errorf("claim once: %w", err)
+		}
+		if len(msgIDs) == 0 {
+			break
+		}
+		for j := range msgIDs {
+			if err := handler(ctx, msgIDs[j], taskIDs[j]); err != nil {
+				return fmt.Errorf("recover handler: %w", err)
+			}
+		}
+	}
+	ids, err := tasks.ListPendingOrRunningSince(ctx, since)
+	if err != nil {
+		return fmt.Errorf("list pending: %w", err)
+	}
+	for _, id := range ids {
+		if _, err := prod.Publish(ctx, string(id)); err != nil {
+			return fmt.Errorf("reconcile publish %s: %w", id, err)
+		}
+	}
+	return nil
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/worker/... -run "TestReaperHandler|TestBootRecover" -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/worker/recovery.go internal/worker/recovery_test.go
+git commit -m "feat(worker): reaper handler + boot recovery"
+```
+
+---
+
+### Task 4.7: Wire Phase 4 + verify + tag
+
+**Files:**
+- Modify: `internal/api/server.go`
+- Modify: `cmd/server/main.go`
+
+- [ ] **Step 1: Add the edits route to `internal/api/server.go`**
+
+Replace the file with:
+
+```go
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+type FileFinder interface {
+	GetByID(ctx context.Context, id task.FileID) (*mysqlrepo.File, error)
+}
+
+type LocalFiles interface {
+	Open(path string) (io.ReadCloser, error)
+}
+
+type Deps struct {
+	Registry    *prometheus.Registry
+	Metrics     *metrics.Metrics
+	APIKeys     APIKeyFinder
+	RateLimiter *ratelimit.Limiter
+	TaskService TaskService
+	Files       FileFinder
+	LocalFiles  LocalFiles
+}
+
+func NewServer(d Deps) http.Handler {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	r.GET("/metrics", gin.WrapH(metrics.Handler(d.Registry)))
+
+	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
+		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
+		v1.POST("/images/generations", GenerationHandler(d.TaskService))
+		v1.POST("/images/edits", EditHandler(d.TaskService))
+		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
+		if d.Files != nil && d.LocalFiles != nil {
+			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))
+		}
+	}
+
+	return r
+}
+```
+
+- [ ] **Step 2: Wire boot recovery + reaper goroutine in `cmd/server/main.go`**
+
+Replace the file with:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/api"
+	"github.com/baixuejie/image-2/internal/config"
+	applog "github.com/baixuejie/image-2/internal/log"
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/queue"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/storage/localfile"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/storage/redisx"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+	"github.com/baixuejie/image-2/internal/worker"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+)
+
+func main() {
+	cfgPath := flag.String("config", "configs/config.yaml", "path to config file")
+	flag.Parse()
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		stderr("load config: " + err.Error())
+		os.Exit(1)
+	}
+	logger, err := applog.New(cfg.Log.Level)
+	if err != nil {
+		stderr("init logger: " + err.Error())
+		os.Exit(1)
+	}
+	defer logger.Sync()
+
+	db, err := mysqlrepo.Open(cfg.MySQL.DSN, cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	if err != nil {
+		logger.Fatal("open mysql", zap.Error(err))
+	}
+	defer db.Close()
+
+	rdb, err := redisx.New(redisx.Config{Addr: cfg.Redis.Addr, Password: cfg.Redis.Password, DB: cfg.Redis.DB})
+	if err != nil {
+		logger.Fatal("open redis", zap.Error(err))
+	}
+	defer rdb.Close()
+
+	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
+	taskRepo := mysqlrepo.NewTaskRepo(db)
+	fileRepo := mysqlrepo.NewFileRepo(db)
+	limiter := ratelimit.New(rdb)
+	producer := queue.NewProducer(rdb, "image:queue")
+	svc := task.NewService(taskRepo, producer)
+	store := localfile.New(cfg.Storage.Local.BaseDir)
+	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
+	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
+
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+
+	handler := api.NewServer(api.Deps{
+		Registry:    reg,
+		Metrics:     m,
+		APIKeys:     apiKeyRepo,
+		RateLimiter: limiter,
+		TaskService: svc,
+		Files:       fileRepo,
+		LocalFiles:  store,
+	})
+
+	srv := &http.Server{
+		Addr:         cfg.Server.Addr,
+		Handler:      handler,
+		ReadTimeout:  cfg.Server.ReadTimeout,
+		WriteTimeout: cfg.Server.WriteTimeout,
+	}
+
+	retryMax := cfg.Worker.RetryMax
+	if retryMax <= 0 {
+		retryMax = 3
+	}
+
+	bootReaper := queue.NewReaper(rdb, "image:queue", "workers", "boot-recover", 0)
+	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, "image:queue", "workers", time.Now().Add(-24*time.Hour), bootHandler); err != nil {
+		logger.Error("boot recover", zap.Error(err))
+	}
+	bootCancel()
+
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
+		return queue.NewConsumer(rdb, "image:queue", "workers")
+	}, func(ctx context.Context, taskID string) error {
+		return processor.Process(ctx, task.TaskID(taskID))
+	})
+	go func() {
+		logger.Info("worker pool starting", zap.Int("size", cfg.Worker.PoolSize))
+		if err := pool.Start(poolCtx); err != nil {
+			logger.Error("worker pool exited", zap.Error(err))
+		}
+	}()
+
+	reaperCtx, reaperCancel := context.WithCancel(context.Background())
+	defer reaperCancel()
+	minIdle := cfg.Reaper.PELTimeout
+	if minIdle <= 0 {
+		minIdle = 15 * time.Minute
+	}
+	reaperInterval := cfg.Reaper.PELTimeout
+	if reaperInterval <= 0 {
+		reaperInterval = time.Minute
+	}
+	liveReaper := queue.NewReaper(rdb, "image:queue", "workers", "reaper", minIdle)
+	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	go func() {
+		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
+		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
+			logger.Error("reaper exited", zap.Error(err))
+		}
+	}()
+
+	go func() {
+		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatal("http server failed", zap.Error(err))
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	logger.Info("shutting down")
+
+	reaperCancel()
+	poolCancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error("server shutdown", zap.Error(err))
+	}
+}
+
+func stderr(s string) {
+	_, _ = os.Stderr.WriteString(s + "\n")
+}
+```
+
+- [ ] **Step 3: Verify build**
+
+Run: `go build ./...`
+Expected: exit 0.
+
+- [ ] **Step 4: Verify tests**
+
+Run: `go test ./... -count=1`
+Expected: PASS for all packages. The MySQL integration tests skip cleanly when `IMAGE2_TEST_MYSQL_DSN` is unset; that is acceptable.
+
+- [ ] **Step 5: Commit + tag**
+
+```sh
+git add internal/api/server.go cmd/server/main.go
+git commit -m "feat(server): wire edits route + boot recovery + reaper for Phase 4"
+git tag -a phase-4-edits-reaper -m "Phase 4: edits + reaper + boot recovery"
+```
+
 
 ---
 
