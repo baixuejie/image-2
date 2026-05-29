@@ -84,6 +84,19 @@ func main() {
 		WriteTimeout: cfg.Server.WriteTimeout,
 	}
 
+	retryMax := cfg.Worker.RetryMax
+	if retryMax <= 0 {
+		retryMax = 3
+	}
+
+	bootReaper := queue.NewReaper(rdb, "image:queue", "workers", "boot-recover", 0)
+	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, "image:queue", "workers", time.Now().Add(-24*time.Hour), bootHandler); err != nil {
+		logger.Error("boot recover", zap.Error(err))
+	}
+	bootCancel()
+
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	defer poolCancel()
 	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
@@ -95,6 +108,25 @@ func main() {
 		logger.Info("worker pool starting", zap.Int("size", cfg.Worker.PoolSize))
 		if err := pool.Start(poolCtx); err != nil {
 			logger.Error("worker pool exited", zap.Error(err))
+		}
+	}()
+
+	reaperCtx, reaperCancel := context.WithCancel(context.Background())
+	defer reaperCancel()
+	minIdle := cfg.Reaper.PELTimeout
+	if minIdle <= 0 {
+		minIdle = 15 * time.Minute
+	}
+	reaperInterval := cfg.Reaper.PELTimeout
+	if reaperInterval <= 0 {
+		reaperInterval = time.Minute
+	}
+	liveReaper := queue.NewReaper(rdb, "image:queue", "workers", "reaper", minIdle)
+	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, "image:queue", "workers", retryMax)
+	go func() {
+		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
+		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
+			logger.Error("reaper exited", zap.Error(err))
 		}
 	}()
 
@@ -110,6 +142,7 @@ func main() {
 	<-stop
 	logger.Info("shutting down")
 
+	reaperCancel()
 	poolCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -13,8 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// FileFinder and LocalFiles are exported aliases for the route-local
-// interfaces in handler_file.go so cmd/server can plug in concrete deps.
 type FileFinder interface {
 	GetByID(ctx context.Context, id task.FileID) (*mysqlrepo.File, error)
 }
@@ -44,6 +42,7 @@ func NewServer(d Deps) http.Handler {
 	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
 		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
 		v1.POST("/images/generations", GenerationHandler(d.TaskService))
+		v1.POST("/images/edits", EditHandler(d.TaskService))
 		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
 		if d.Files != nil && d.LocalFiles != nil {
 			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))
