@@ -76,17 +76,18 @@ func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamC
 }
 
 type editPayload struct {
-	Model        string   `json:"model"`
-	Prompt       string   `json:"prompt"`
-	N            int      `json:"n"`
-	Size         string   `json:"size,omitempty"`
-	Quality      string   `json:"quality,omitempty"`
-	Background   string   `json:"background,omitempty"`
-	OutputFormat string   `json:"output_format,omitempty"`
-	Images       []string `json:"images"`
-	ImageMimes   []string `json:"image_mimes"`
-	Mask         string   `json:"mask,omitempty"`
-	MaskMime     string   `json:"mask_mime,omitempty"`
+	Model          string   `json:"model"`
+	Prompt         string   `json:"prompt"`
+	N              int      `json:"n"`
+	Size           string   `json:"size,omitempty"`
+	Quality        string   `json:"quality,omitempty"`
+	Background     string   `json:"background,omitempty"`
+	OutputFormat   string   `json:"output_format,omitempty"`
+	ResponseFormat string   `json:"response_format,omitempty"`
+	Images         []string `json:"images"`
+	ImageMimes     []string `json:"image_mimes"`
+	Mask           string   `json:"mask,omitempty"`
+	MaskMime       string   `json:"mask_mime,omitempty"`
 }
 
 func (p *Processor) Process(ctx context.Context, id task.TaskID) error {
@@ -132,6 +133,12 @@ func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
 	if req.N == 0 {
 		req.N = 1
 	}
+	// response_format isn't part of the upstream wire request — it lives
+	// alongside the rest of the user payload. Pluck it out separately.
+	var rf struct {
+		ResponseFormat string `json:"response_format"`
+	}
+	_ = json.Unmarshal(t.RequestPayload, &rf)
 
 	resp, err := p.callWithRetry(ctx, req)
 	if err != nil {
@@ -139,7 +146,7 @@ func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
 		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
 		return nil
 	}
-	return p.persistResult(ctx, t.ID, req.OutputFormat, resp)
+	return p.persistResult(ctx, t.ID, req.OutputFormat, rf.ResponseFormat, resp)
 }
 
 func (p *Processor) processEdit(ctx context.Context, t *task.Task) error {
@@ -199,12 +206,19 @@ func (p *Processor) processEdit(ctx context.Context, t *task.Task) error {
 		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
 		return nil
 	}
-	return p.persistResult(ctx, t.ID, ep.OutputFormat, resp)
+	return p.persistResult(ctx, t.ID, ep.OutputFormat, ep.ResponseFormat, resp)
 }
 
-func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outputFormat string, resp *upstream.GenerateResponse) error {
+func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outputFormat, responseFormat string, resp *upstream.GenerateResponse) error {
+	wantB64 := responseFormat == "b64_json"
 	data := make([]map[string]any, 0, len(resp.Images))
 	for i, img := range resp.Images {
+		if wantB64 {
+			data = append(data, map[string]any{
+				"b64_json": base64.StdEncoding.EncodeToString(img),
+			})
+			continue
+		}
 		fid := task.NewFileID()
 		ext := pickExt(outputFormat)
 		path, size, err := p.Store.Save(ctx, fid, ext, bytesReader(img))

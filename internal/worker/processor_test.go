@@ -204,6 +204,80 @@ func TestProcessor_OmitsUsageWhenAbsent(t *testing.T) {
 	}
 }
 
+func TestProcessor_GenerationB64JSON(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{
+		"prompt": "hi", "n": 1, "size": "1024x1024", "response_format": "b64_json",
+	})
+	tk := &task.Task{ID: "img_b64", Type: task.TypeGeneration, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	imgBytes := []byte("\x89PNGRAW\xFF")
+	up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 7, Images: [][]byte{imgBytes}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if len(fr.inserted) != 0 || len(st.saved) != 0 {
+		t.Fatalf("b64_json must skip file persistence: files=%d saves=%d", len(fr.inserted), len(st.saved))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(tr.resultJS, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	data := got["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("data len: %d", len(data))
+	}
+	first := data[0].(map[string]any)
+	if _, ok := first["url"]; ok {
+		t.Errorf("b64_json mode must not emit url field: %v", first)
+	}
+	want := base64.StdEncoding.EncodeToString(imgBytes)
+	if first["b64_json"] != want {
+		t.Errorf("b64 mismatch: got %q want %q", first["b64_json"], want)
+	}
+}
+
+func TestProcessor_EditB64JSON(t *testing.T) {
+	imgBytes := []byte("RAWIMGDATA")
+	imgB64 := base64.StdEncoding.EncodeToString(imgBytes)
+	body, _ := json.Marshal(map[string]any{
+		"prompt":          "edit me",
+		"n":               1,
+		"size":            "1024x1024",
+		"response_format": "b64_json",
+		"images":          []string{imgB64},
+		"image_mimes":     []string{"image/png"},
+	})
+	tk := &task.Task{ID: "img_eb", Type: task.TypeEdit, RequestPayload: body, Status: task.StatusPending}
+	tr := &fakeTaskRepo{get: tk}
+	fr := &fakeFileRepo{}
+	st := &fakeStore{}
+	out := []byte("\x89PNGOUT")
+	up := &fakeUpstream{editResp: &upstream.GenerateResponse{Created: 9, Images: [][]byte{out}}}
+	clk := &fakeClock{now: time.Unix(1748428800, 0)}
+	p := newProcessor(t, tr, fr, st, up, clk)
+
+	if err := p.Process(context.Background(), tk.ID); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if len(fr.inserted) != 0 || len(st.saved) != 0 {
+		t.Fatalf("b64_json must skip file persistence on edit: files=%d saves=%d", len(fr.inserted), len(st.saved))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(tr.resultJS, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	first := got["data"].([]any)[0].(map[string]any)
+	want := base64.StdEncoding.EncodeToString(out)
+	if first["b64_json"] != want {
+		t.Errorf("b64 mismatch: got %q want %q", first["b64_json"], want)
+	}
+}
+
 func TestProcessor_4xxNoRetry(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1})
 	tk := &task.Task{ID: "img_t", Type: task.TypeGeneration, RequestPayload: body}

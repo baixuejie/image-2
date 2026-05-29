@@ -158,17 +158,18 @@ func EditHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
 		}
 
 		payload := map[string]any{
-			"model":         c.PostForm("model"),
-			"prompt":        prompt,
-			"n":             n,
-			"size":          size,
-			"quality":       c.PostForm("quality"),
-			"background":    c.PostForm("background"),
-			"output_format": c.PostForm("output_format"),
-			"images":        b64Images,
-			"image_mimes":   imageMIMEs,
-			"mask":          maskB64,
-			"mask_mime":     maskMIME,
+			"model":           c.PostForm("model"),
+			"prompt":          prompt,
+			"n":               n,
+			"size":            size,
+			"quality":         c.PostForm("quality"),
+			"background":      c.PostForm("background"),
+			"output_format":   c.PostForm("output_format"),
+			"response_format": c.PostForm("response_format"),
+			"images":          b64Images,
+			"image_mimes":     imageMIMEs,
+			"mask":            maskB64,
+			"mask_mime":       maskMIME,
 		}
 		raw, _ := json.Marshal(payload)
 
