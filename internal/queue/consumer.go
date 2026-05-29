@@ -30,6 +30,16 @@ func (c *Consumer) EnsureGroup(ctx context.Context) error {
 }
 
 func (c *Consumer) Run(ctx context.Context, consumerName string, handler func(ctx context.Context, taskID string) error) error {
+	return c.RunWithFields(ctx, consumerName, func(ctx context.Context, fields map[string]any) error {
+		taskID, _ := fields["task_id"].(string)
+		return handler(ctx, taskID)
+	})
+}
+
+// RunWithFields is the field-aware variant. The handler receives every
+// field on the stream entry, not just task_id, so callers (e.g. the
+// callback worker) can read auxiliary metadata like attempt counts.
+func (c *Consumer) RunWithFields(ctx context.Context, consumerName string, handler func(ctx context.Context, fields map[string]any) error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
@@ -55,11 +65,7 @@ func (c *Consumer) Run(ctx context.Context, consumerName string, handler func(ct
 		}
 		for _, st := range streams {
 			for _, msg := range st.Messages {
-				taskID, _ := msg.Values["task_id"].(string)
-				_ = handler(ctx, taskID)
-				// Spec 6.3: in-memory retry already happened inside handler;
-				// always XACK so the entry leaves the PEL. Reaper handles
-				// crash-recovery via XAUTOCLAIM in Phase 4.
+				_ = handler(ctx, msg.Values)
 				_ = c.rdb.XAck(ctx, c.stream, c.group, msg.ID).Err()
 			}
 		}

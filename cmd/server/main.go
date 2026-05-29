@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -98,6 +99,8 @@ func main() {
 
 	callbackGuard := callback.NewValidator()
 	callbackSender := callback.NewSender(taskRepo, &http.Client{Timeout: 10 * time.Second})
+	callbackRetry := callback.NewRetryQueue(rdb)
+	callbackSender.Retry = callbackRetry
 
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg)
@@ -177,18 +180,33 @@ func main() {
 	if err := cbConsumer.EnsureGroup(cbCtx); err != nil {
 		logger.Error("ensure callback group", zap.Error(err))
 	}
-	cbHandler := func(ctx context.Context, id string) error {
-		return callbackSender.Send(ctx, id)
+	cbHandler := func(ctx context.Context, fields map[string]any) error {
+		id, _ := fields["task_id"].(string)
+		attempt := 1
+		if raw, ok := fields["attempt"].(string); ok && raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				attempt = n
+			}
+		}
+		return callbackSender.SendAttempt(ctx, id, attempt)
 	}
 	for i := 0; i < cbPoolSize; i++ {
 		name := fmt.Sprintf("callback-%d", i)
 		go func(consumerName string) {
 			logger.Info("callback worker starting", zap.String("name", consumerName))
-			if err := cbConsumer.Run(cbCtx, consumerName, cbHandler); err != nil {
+			if err := cbConsumer.RunWithFields(cbCtx, consumerName, cbHandler); err != nil {
 				logger.Error("callback worker exited", zap.String("name", consumerName), zap.Error(err))
 			}
 		}(name)
 	}
+
+	cbDispatcher := callback.NewDispatcher(callbackRetry, callbackProducer)
+	go func() {
+		logger.Info("callback retry dispatcher starting", zap.Duration("tick", cbDispatcher.Tick))
+		if err := cbDispatcher.Run(cbCtx); err != nil {
+			logger.Error("callback retry dispatcher exited", zap.Error(err))
+		}
+	}()
 
 	go func() {
 		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))

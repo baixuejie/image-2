@@ -36,17 +36,35 @@ func (c *fakeSenderClock) Sleep(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-func newSenderForTest(t *testing.T, finder TaskFinder, url string) (*Sender, *fakeSenderClock) {
+type fakeRetryScheduler struct {
+	calls []scheduledRetry
+	err   error
+}
+
+type scheduledRetry struct {
+	TaskID  string
+	Attempt int
+	ReadyAt time.Time
+}
+
+func (f *fakeRetryScheduler) Schedule(_ context.Context, taskID string, attempt int, readyAt time.Time) error {
+	f.calls = append(f.calls, scheduledRetry{TaskID: taskID, Attempt: attempt, ReadyAt: readyAt})
+	return f.err
+}
+
+func newSenderForTest(t *testing.T, finder TaskFinder, url string) (*Sender, *fakeSenderClock, *fakeRetryScheduler) {
 	t.Helper()
 	clk := &fakeSenderClock{now: time.Unix(1748428800, 0)}
+	retry := &fakeRetryScheduler{}
 	s := &Sender{
 		Tasks:    finder,
 		Client:   &http.Client{Timeout: 5 * time.Second},
 		Backoffs: []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute},
 		Clock:    clk,
+		Retry:    retry,
 	}
 	_ = url
-	return s, clk
+	return s, clk, retry
 }
 
 func TestSender_Send_Success_OneRequestSignedBody(t *testing.T) {
@@ -71,13 +89,16 @@ func TestSender_Send_Success_OneRequestSignedBody(t *testing.T) {
 		CallbackURL:    srv.URL,
 		CallbackSecret: "topsecret",
 	}
-	s, _ := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+	s, _, retry := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
 
 	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if got := atomic.LoadInt32(&callCount); got != 1 {
 		t.Fatalf("expected 1 request, got %d", got)
+	}
+	if len(retry.calls) != 0 {
+		t.Errorf("2xx must not schedule retry, got %v", retry.calls)
 	}
 	if !strings.Contains(string(gotBody), `"task_id":"img_ok"`) {
 		t.Fatalf("body missing task_id: %s", gotBody)
@@ -93,15 +114,11 @@ func TestSender_Send_Success_OneRequestSignedBody(t *testing.T) {
 	}
 }
 
-func TestSender_Send_RetriesOn500ThenSucceeds(t *testing.T) {
+func TestSender_Send_500SchedulesRetry(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		n := atomic.AddInt32(&calls, 1)
-		if n < 3 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
@@ -112,23 +129,34 @@ func TestSender_Send_RetriesOn500ThenSucceeds(t *testing.T) {
 		ResultPayload: []byte(`{"created":1,"data":[]}`),
 		CallbackURL:   srv.URL,
 	}
-	s, clk := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+	s, clk, retry := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
 
 	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	if got := atomic.LoadInt32(&calls); got != 3 {
-		t.Fatalf("expected 3 requests, got %d", got)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("Send must POST exactly once and offload retry to scheduler, got %d", got)
 	}
-	if len(clk.Sleeps) != 2 {
-		t.Fatalf("expected 2 sleeps, got %v", clk.Sleeps)
+	if len(clk.Sleeps) != 0 {
+		t.Fatalf("Send must NOT block on sleep, got %v", clk.Sleeps)
 	}
-	if clk.Sleeps[0] != 1*time.Second || clk.Sleeps[1] != 5*time.Second {
-		t.Fatalf("sleep schedule = %v want [1s 5s]", clk.Sleeps)
+	if len(retry.calls) != 1 {
+		t.Fatalf("expected 1 scheduled retry, got %v", retry.calls)
+	}
+	got := retry.calls[0]
+	if got.TaskID != string(tk.ID) {
+		t.Errorf("scheduled task_id = %q want %q", got.TaskID, tk.ID)
+	}
+	if got.Attempt != 2 {
+		t.Errorf("scheduled attempt = %d want 2", got.Attempt)
+	}
+	wantReady := clk.now.Add(s.Backoffs[0])
+	if !got.ReadyAt.Equal(wantReady) {
+		t.Errorf("ready_at = %v want %v", got.ReadyAt, wantReady)
 	}
 }
 
-func TestSender_Send_GivesUpAfterAllRetriesAndSwallows(t *testing.T) {
+func TestSender_SendAttempt_LastAttemptDropsAfterBudget(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -140,19 +168,48 @@ func TestSender_Send_GivesUpAfterAllRetriesAndSwallows(t *testing.T) {
 		ID:           "img_dead",
 		Status:       task.StatusFailed,
 		CreatedAt:    time.Unix(1748428800, 0),
-		ErrorPayload: []byte(`{"error":{"type":"server_error","code":"upstream_error","message":"x"}}`),
+		ErrorPayload: []byte(`{"error":{}}`),
 		CallbackURL:  srv.URL,
 	}
-	s, clk := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+	s, _, retry := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+
+	// Backoffs has 5 entries → final budgeted attempt is 6 (no further retry).
+	if err := s.SendAttempt(context.Background(), string(tk.ID), len(s.Backoffs)+1); err != nil {
+		t.Fatalf("SendAttempt: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected 1 POST, got %d", got)
+	}
+	if len(retry.calls) != 0 {
+		t.Errorf("budget exhausted: must NOT schedule another retry, got %v", retry.calls)
+	}
+}
+
+func TestSender_Send_4xxNoRetryNoSchedule(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_4xx",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: []byte(`{}`),
+		CallbackURL:   srv.URL,
+	}
+	s, _, retry := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
 
 	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
-		t.Fatalf("Send must return nil so consumer XACKs: %v", err)
+		t.Fatalf("Send: %v", err)
 	}
-	if got := atomic.LoadInt32(&calls); got != int32(len(s.Backoffs)+1) {
-		t.Fatalf("expected %d attempts, got %d", len(s.Backoffs)+1, got)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected 1 POST, got %d", got)
 	}
-	if len(clk.Sleeps) != len(s.Backoffs) {
-		t.Fatalf("expected %d sleeps, got %d", len(s.Backoffs), len(clk.Sleeps))
+	if len(retry.calls) != 0 {
+		t.Errorf("4xx must not schedule retry, got %v", retry.calls)
 	}
 }
 
@@ -171,7 +228,7 @@ func TestSender_Send_NoSecretMeansNoSignatureHeader(t *testing.T) {
 		ResultPayload: []byte(`{"created":1,"data":[]}`),
 		CallbackURL:   srv.URL,
 	}
-	s, _ := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+	s, _, _ := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
 
 	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -194,5 +251,30 @@ func TestNewSender_AppliesDefaults(t *testing.T) {
 	}
 	if s.Clock == nil {
 		t.Fatal("Clock must default to non-nil")
+	}
+}
+
+func TestSender_Send_NoRetrySchedulerDropsAfterOneAttempt(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_no_sched",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: []byte(`{}`),
+		CallbackURL:   srv.URL,
+	}
+	s := NewSender(&stubFinder{t: tk}, &http.Client{Timeout: time.Second})
+	// Retry stays nil → retriable failure should be dropped silently.
+	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("expected 1 POST, got %d", got)
 	}
 }

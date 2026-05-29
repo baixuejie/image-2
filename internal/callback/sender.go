@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -14,6 +13,12 @@ import (
 // TaskFinder is the read-only subset of the MySQL task repo the sender needs.
 type TaskFinder interface {
 	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+}
+
+// RetryScheduler hands a delayed retry off to the persistent retry queue
+// (Redis ZSET). Implemented by *RetryQueue.
+type RetryScheduler interface {
+	Schedule(ctx context.Context, taskID string, attempt int, readyAt time.Time) error
 }
 
 // Clock is injected so tests don't actually sleep between retries.
@@ -28,6 +33,8 @@ func (realSenderClock) Now() time.Time        { return time.Now() }
 func (realSenderClock) Sleep(d time.Duration) { time.Sleep(d) }
 
 // DefaultBackoffs is the spec-mandated retry schedule for callback POSTs.
+// Index i is the delay BEFORE attempt (i+2) — i.e. the gap after the
+// initial attempt fails.
 var DefaultBackoffs = []time.Duration{
 	1 * time.Second,
 	5 * time.Second,
@@ -36,17 +43,23 @@ var DefaultBackoffs = []time.Duration{
 	10 * time.Minute,
 }
 
-// Sender posts terminal task envelopes to user-provided callback URLs.
-// Each POST is signed (when a secret is present) and retried per Backoffs.
+// Sender posts a single callback POST per invocation. On retriable
+// failure it schedules the next attempt onto the retry ZSET (so the
+// worker is freed immediately) and returns. The dispatcher republishes
+// onto the live stream when the delay elapses.
 type Sender struct {
 	Tasks    TaskFinder
 	Client   *http.Client
 	Backoffs []time.Duration
 	Clock    Clock
+	Retry    RetryScheduler
 }
 
 // NewSender returns a Sender with the spec defaults applied. If client is
-// nil, a 10s-timeout client is substituted.
+// nil, a 10s-timeout client is substituted. Retry must be set explicitly
+// at wiring time — without it, retriable failures are dropped after one
+// attempt (preserving the old "best-effort" semantics for tests that
+// don't care about the retry path).
 func NewSender(tasks TaskFinder, client *http.Client) *Sender {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -93,12 +106,18 @@ func buildEnvelope(t *task.Task) []byte {
 	return out
 }
 
-// Send fetches the task, builds the async envelope, signs the body, then POSTs
-// to t.CallbackURL with up to len(Backoffs)+1 attempts. Network errors and 5xx
-// responses are retried on the configured schedule. 2xx stops immediately.
-// Send always returns nil after the final attempt so the queue consumer XACKs
-// — durability of the terminal state lives in MySQL, not in the callback PEL.
+// Send fetches the task, builds the envelope, signs it, then POSTs once.
+// 2xx and 4xx are terminal; on retriable failure the next attempt is
+// scheduled in Redis (returns immediately so the worker isn't blocked).
+// Returns nil so the consumer XACKs — durability lives in MySQL.
 func (s *Sender) Send(ctx context.Context, taskID string) error {
+	return s.SendAttempt(ctx, taskID, 1)
+}
+
+// SendAttempt posts the callback for `attempt` (1-based). On a retriable
+// failure with budget remaining, schedules attempt+1 onto the retry ZSET
+// at now + Backoffs[attempt-1].
+func (s *Sender) SendAttempt(ctx context.Context, taskID string, attempt int) error {
 	if s.Clock == nil {
 		s.Clock = realSenderClock{}
 	}
@@ -108,10 +127,12 @@ func (s *Sender) Send(ctx context.Context, taskID string) error {
 	if s.Client == nil {
 		s.Client = &http.Client{Timeout: 10 * time.Second}
 	}
+	if attempt < 1 {
+		attempt = 1
+	}
 
 	t, err := s.Tasks.GetByID(ctx, task.TaskID(taskID))
 	if err != nil {
-		// Cannot rebuild the envelope — there's nothing useful to retry.
 		return nil
 	}
 	if t.CallbackURL == "" {
@@ -120,25 +141,21 @@ func (s *Sender) Send(ctx context.Context, taskID string) error {
 	body := buildEnvelope(t)
 	sig := Sign(t.CallbackSecret, body)
 
-	attempts := len(s.Backoffs) + 1
-	for i := 0; i < attempts; i++ {
-		ok, retriable := s.attempt(ctx, t.CallbackURL, body, sig)
-		if ok {
-			return nil
-		}
-		if !retriable {
-			return nil
-		}
-		if i >= len(s.Backoffs) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-		s.Clock.Sleep(s.Backoffs[i])
+	ok, retriable := s.attempt(ctx, t.CallbackURL, body, sig)
+	if ok || !retriable {
+		return nil
 	}
+	// Retriable failure: hand off to the persistent retry queue if there's
+	// budget left. Without a Retry scheduler wired, drop after one attempt.
+	if attempt > len(s.Backoffs) {
+		return nil
+	}
+	if s.Retry == nil {
+		return nil
+	}
+	delay := s.Backoffs[attempt-1]
+	readyAt := s.Clock.Now().Add(delay)
+	_ = s.Retry.Schedule(ctx, taskID, attempt+1, readyAt)
 	return nil
 }
 
@@ -168,7 +185,6 @@ func (s *Sender) attempt(ctx context.Context, url string, body []byte, sig strin
 	if resp.StatusCode >= 500 {
 		return false, true
 	}
-	// 3xx/4xx: don't retry, but log via returned err shape if needed.
-	_ = fmt.Sprintf // keep fmt imported for future structured logging
+	// 3xx/4xx: don't retry.
 	return false, false
 }
