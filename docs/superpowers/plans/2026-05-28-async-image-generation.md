@@ -8127,4 +8127,2409 @@ git tag -a phase-4-edits-reaper -m "Phase 4: edits + reaper + boot recovery"
 2. Integration: create task with callback_url pointing at a `httptest.Server` → assert it received signed body with matching HMAC
 3. `git tag -a phase-5-callbacks -m "Phase 5: callbacks + SSRF + integration"`
 
-<<PHASE5_TASKS_PLACEHOLDER>>
+---
+
+### Task 5.1: HMAC-SHA256 callback signer
+
+**Files:**
+- Create: `internal/callback/signer.go` (HMAC-SHA256 signer used to sign outgoing callback bodies)
+- Create: `internal/callback/signer_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/callback/signer_test.go`:
+
+```go
+package callback
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+)
+
+func TestSign_EmptySecretReturnsEmpty(t *testing.T) {
+	if got := Sign("", []byte("anything")); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+}
+
+func TestSign_KnownVector(t *testing.T) {
+	mac := hmac.New(sha256.New, []byte("key"))
+	mac.Write([]byte("hello world"))
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if got := Sign("key", []byte("hello world")); got != want {
+		t.Fatalf("Sign mismatch:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestSign_DifferentBodiesProduceDifferentSigs(t *testing.T) {
+	a := Sign("key", []byte("body-a"))
+	b := Sign("key", []byte("body-b"))
+	if a == b {
+		t.Fatalf("expected different sigs, got %q == %q", a, b)
+	}
+	if a == "" || b == "" {
+		t.Fatalf("expected non-empty sigs, got %q / %q", a, b)
+	}
+}
+```
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/callback/... -run TestSign -count=1`
+Expected: FAIL — `Sign` undefined (package `callback` does not exist yet).
+
+- [ ] **Step 3: Implement `internal/callback/signer.go`**
+
+```go
+package callback
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+)
+
+// Sign returns "sha256=" + hex(hmac_sha256(secret, body)).
+// When secret is empty, Sign returns "" so callers can omit the
+// X-Signature header entirely for callbacks that opted out of signing.
+func Sign(secret string, body []byte) string {
+	if secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/callback/... -run TestSign -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/callback/signer.go internal/callback/signer_test.go
+git commit -m "feat(callback): hmac-sha256 signer"
+```
+
+---
+
+### Task 5.2: SSRF URL guard
+
+**Files:**
+- Create: `internal/callback/urlguard.go` (validates callback URLs against private/loopback/link-local ranges)
+- Create: `internal/callback/urlguard_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/callback/urlguard_test.go`:
+
+```go
+package callback
+
+import (
+	"errors"
+	"net"
+	"strings"
+	"testing"
+)
+
+func fakeResolver(m map[string][]net.IP) func(host string) ([]net.IP, error) {
+	return func(host string) ([]net.IP, error) {
+		if ips, ok := m[host]; ok {
+			return ips, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+}
+
+func TestValidator_RejectsBadScheme(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(nil)}
+	for _, raw := range []string{
+		"ftp://example.com/cb",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"gopher://x/",
+	} {
+		if err := v.Validate(raw); !errors.Is(err, ErrInvalidCallbackURL) {
+			t.Errorf("Validate(%q) err=%v, want ErrInvalidCallbackURL", raw, err)
+		}
+	}
+}
+
+func TestValidator_RejectsEmptyHost(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(nil)}
+	if err := v.Validate("https:///path"); !errors.Is(err, ErrInvalidCallbackURL) {
+		t.Fatalf("err=%v, want ErrInvalidCallbackURL", err)
+	}
+}
+
+func TestValidator_RejectsBareIPLiterals(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(nil)}
+	for _, raw := range []string{
+		"http://10.0.0.5/cb",
+		"http://172.16.5.4/cb",
+		"http://192.168.1.1/cb",
+		"http://127.0.0.1/cb",
+		"http://169.254.169.254/cb",
+		"http://[::1]/cb",
+		"http://[fc00::1]/cb",
+		"http://[fe80::1]/cb",
+		"http://0.0.0.0/cb",
+	} {
+		if err := v.Validate(raw); !errors.Is(err, ErrInvalidCallbackURL) {
+			t.Errorf("Validate(%q) err=%v, want ErrInvalidCallbackURL", raw, err)
+		}
+	}
+}
+
+func TestValidator_RejectsHostnameResolvingToPrivateIP(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(map[string][]net.IP{
+		"internal.example.com": {net.ParseIP("192.168.1.1")},
+	})}
+	if err := v.Validate("https://internal.example.com/cb"); !errors.Is(err, ErrInvalidCallbackURL) {
+		t.Fatalf("err=%v, want ErrInvalidCallbackURL", err)
+	}
+}
+
+func TestValidator_AcceptsPublicIP(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(nil)}
+	if err := v.Validate("https://8.8.8.8/cb"); err != nil {
+		t.Fatalf("Validate public ip err=%v", err)
+	}
+}
+
+func TestValidator_AcceptsPublicHostname(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(map[string][]net.IP{
+		"hook.example.com": {net.ParseIP("8.8.8.8")},
+	})}
+	if err := v.Validate("https://hook.example.com/cb"); err != nil {
+		t.Fatalf("Validate public hostname err=%v", err)
+	}
+}
+
+func TestValidator_PropagatesResolverError(t *testing.T) {
+	v := &Validator{resolver: fakeResolver(nil)}
+	err := v.Validate("https://nope.invalid/cb")
+	if err == nil {
+		t.Fatal("expected resolver failure to surface")
+	}
+	if !errors.Is(err, ErrInvalidCallbackURL) && !strings.Contains(err.Error(), "no such host") {
+		t.Fatalf("unexpected err: %v", err)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/callback/... -run TestValidator -count=1`
+Expected: FAIL — `Validator` and `ErrInvalidCallbackURL` undefined.
+
+- [ ] **Step 3: Implement `internal/callback/urlguard.go`**
+
+```go
+package callback
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+)
+
+// ErrInvalidCallbackURL is returned for any URL that fails scheme, host, or
+// SSRF-range checks. Callers compare with errors.Is.
+var ErrInvalidCallbackURL = errors.New("invalid_callback_url")
+
+// Validator enforces the SSRF policy for outgoing callback URLs.
+// resolver is injectable so tests don't hit real DNS.
+type Validator struct {
+	resolver func(host string) ([]net.IP, error)
+}
+
+// NewValidator returns a Validator backed by net.LookupIP.
+func NewValidator() *Validator {
+	return &Validator{resolver: net.LookupIP}
+}
+
+var blockedCIDRs = func() []*net.IPNet {
+	cidrs := []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"0.0.0.0/8",
+		"::1/128",
+		"fc00::/7",
+		"fe80::/10",
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic("urlguard: bad CIDR " + c + ": " + err.Error())
+		}
+		out = append(out, n)
+	}
+	return out
+}()
+
+func ipBlocked(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, n := range blockedCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate rejects:
+//   - non-http/https schemes
+//   - empty host
+//   - bare IP literals in private/loopback/link-local ranges
+//   - hostnames whose A/AAAA records resolve to any blocked IP
+func (v *Validator) Validate(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidCallbackURL, err.Error())
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: scheme %q not allowed", ErrInvalidCallbackURL, u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("%w: empty host", ErrInvalidCallbackURL)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ipBlocked(ip) {
+			return fmt.Errorf("%w: ip %s in blocked range", ErrInvalidCallbackURL, ip)
+		}
+		return nil
+	}
+	resolver := v.resolver
+	if resolver == nil {
+		resolver = net.LookupIP
+	}
+	ips, err := resolver(host)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("%w: no addresses for host %s", ErrInvalidCallbackURL, host)
+	}
+	for _, ip := range ips {
+		if ipBlocked(ip) {
+			return fmt.Errorf("%w: %s resolves to blocked %s", ErrInvalidCallbackURL, host, ip)
+		}
+	}
+	return nil
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/callback/... -run TestValidator -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/callback/urlguard.go internal/callback/urlguard_test.go
+git commit -m "feat(callback): SSRF url guard"
+```
+
+---
+
+### Task 5.3: Apply URL guard in handlers
+
+**Files:**
+- Modify: `internal/api/server.go` (add `CallbackGuard` interface + Deps field, plumb into handlers)
+- Modify: `internal/api/handler_generation.go` (factory now takes guard, validates `X-Callback-Url`)
+- Modify: `internal/api/handler_edit.go` (factory now takes guard, validates `X-Callback-Url`)
+- Modify: `internal/api/handler_generation_test.go` (pass stub guard, add reject test)
+- Modify: `internal/api/handler_edit_test.go` (pass stub guard, add reject test)
+
+- [ ] **Step 1: Write the failing test**
+
+Replace `internal/api/handler_generation_test.go` with:
+
+```go
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+type stubService struct {
+	gotReq task.CreateRequest
+	out    *task.Task
+	err    error
+}
+
+func (s *stubService) CreateTask(_ context.Context, r task.CreateRequest) (*task.Task, error) {
+	s.gotReq = r
+	return s.out, s.err
+}
+
+func (s *stubService) QueryTask(_ context.Context, _ task.TaskID) (*task.Task, error) {
+	return nil, nil
+}
+
+type stubGuard struct {
+	err error
+	got string
+}
+
+func (g *stubGuard) Validate(rawURL string) error {
+	g.got = rawURL
+	return g.err
+}
+
+func TestGenerationHandler_OK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_x", Status: task.StatusPending}}
+	guard := &stubGuard{}
+	r := gin.New()
+	r.Use(injectAPIKey(7))
+	r.POST("/v1/images/generations", GenerationHandler(svc, guard))
+
+	body, _ := json.Marshal(map[string]any{
+		"model": "gpt-image-2", "prompt": "hi", "n": 1, "size": "1024x1024",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Callback-Url", "https://hook.example.com/cb")
+	req.Header.Set("X-Callback-Secret", "shh")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 202 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"task_id":"img_x"`) ||
+		!strings.Contains(w.Body.String(), `"status":"pending"`) {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
+		t.Errorf("callback not propagated: %+v", svc.gotReq)
+	}
+	if svc.gotReq.APIKeyID != 7 {
+		t.Errorf("api key id not propagated: %+v", svc.gotReq)
+	}
+	if svc.gotReq.Type != task.TypeGeneration {
+		t.Errorf("type wrong: %v", svc.gotReq.Type)
+	}
+	if guard.got != "https://hook.example.com/cb" {
+		t.Errorf("guard not invoked: got=%q", guard.got)
+	}
+}
+
+func TestGenerationHandler_ValidationErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	guard := &stubGuard{}
+	r := gin.New()
+	r.Use(injectAPIKey(7))
+	r.POST("/v1/images/generations", GenerationHandler(svc, guard))
+
+	cases := map[string]map[string]any{
+		"empty prompt": {"model": "gpt-image-2", "prompt": "", "n": 1, "size": "1024x1024"},
+		"bad size":     {"model": "gpt-image-2", "prompt": "hi", "n": 1, "size": "9x9"},
+		"big n":        {"model": "gpt-image-2", "prompt": "hi", "n": 99, "size": "1024x1024"},
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			b, _ := json.Marshal(body)
+			req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != 400 {
+				t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "invalid_request_error") {
+				t.Fatalf("body=%s", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestGenerationHandler_RejectsInvalidCallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_x", Status: task.StatusPending}}
+	guard := &stubGuard{err: errors.New("nope")}
+	r := gin.New()
+	r.Use(injectAPIKey(7))
+	r.POST("/v1/images/generations", GenerationHandler(svc, guard))
+
+	body, _ := json.Marshal(map[string]any{
+		"model": "gpt-image-2", "prompt": "hi", "n": 1, "size": "1024x1024",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Callback-Url", "http://10.0.0.5/cb")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_callback_url") {
+		t.Fatalf("body should mention invalid_callback_url: %s", w.Body.String())
+	}
+	if guard.got != "http://10.0.0.5/cb" {
+		t.Fatalf("guard not invoked: %q", guard.got)
+	}
+}
+```
+
+Replace `internal/api/handler_edit_test.go` with:
+
+```go
+package api
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"strings"
+	"testing"
+
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+// pngBytes is a minimal valid PNG (1x1 transparent) so http.DetectContentType
+// returns "image/png". The IHDR + IDAT + IEND layout is intentionally minimal.
+var pngBytes = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+	0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+	0x42, 0x60, 0x82,
+}
+
+func writeImagePart(t *testing.T, mw *multipart.Writer, field, filename, ct string, data []byte) {
+	t.Helper()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", `form-data; name="`+field+`"; filename="`+filename+`"`)
+	h.Set("Content-Type", ct)
+	pw, err := mw.CreatePart(h)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	if _, err := pw.Write(data); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+}
+
+func TestEditHandler_OK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_e", Status: task.StatusPending}}
+	guard := &stubGuard{}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("model", "gpt-image-2"); err != nil {
+		t.Fatalf("model: %v", err)
+	}
+	if err := mw.WriteField("prompt", "make it shiny"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	if err := mw.WriteField("n", "1"); err != nil {
+		t.Fatalf("n: %v", err)
+	}
+	if err := mw.WriteField("size", "1024x1024"); err != nil {
+		t.Fatalf("size: %v", err)
+	}
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	writeImagePart(t, mw, "mask", "m.png", "image/png", pngBytes)
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Callback-Url", "https://hook.example.com/cb")
+	req.Header.Set("X-Callback-Secret", "shh")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != 202 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"task_id":"img_e"`) {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+	if svc.gotReq.Type != task.TypeEdit {
+		t.Errorf("type wrong: %v", svc.gotReq.Type)
+	}
+	if svc.gotReq.APIKeyID != 11 {
+		t.Errorf("api key id not propagated: %+v", svc.gotReq)
+	}
+	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
+		t.Errorf("callback not propagated: %+v", svc.gotReq)
+	}
+	if guard.got != "https://hook.example.com/cb" {
+		t.Errorf("guard not invoked: got=%q", guard.got)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(svc.gotReq.RequestPayload, &got); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	images, ok := got["images"].([]any)
+	if !ok || len(images) != 1 {
+		t.Fatalf("images = %v", got["images"])
+	}
+	decoded, err := base64.StdEncoding.DecodeString(images[0].(string))
+	if err != nil {
+		t.Fatalf("b64 decode: %v", err)
+	}
+	if !bytes.Equal(decoded, pngBytes) {
+		t.Fatalf("image bytes round-trip mismatch")
+	}
+	if got["mask"].(string) == "" {
+		t.Errorf("mask missing in payload")
+	}
+	if mimes, _ := got["image_mimes"].([]any); len(mimes) != 1 || mimes[0].(string) != "image/png" {
+		t.Errorf("image_mimes = %v", got["image_mimes"])
+	}
+	if got["mask_mime"].(string) != "image/png" {
+		t.Errorf("mask_mime = %v", got["mask_mime"])
+	}
+}
+
+func TestEditHandler_RejectsMissingPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	guard := &stubGuard{}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("model", "gpt-image-2")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_prompt") {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+}
+
+func TestEditHandler_RejectsBadMime(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{}
+	guard := &stubGuard{}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("prompt", "x")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.txt", "text/plain", []byte("not an image"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_image_type") {
+		t.Fatalf("body=%s", w.Body.String())
+	}
+}
+
+func TestEditHandler_RejectsInvalidCallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &stubService{out: &task.Task{ID: "img_e", Status: task.StatusPending}}
+	guard := &stubGuard{err: errors.New("nope")}
+	r := gin.New()
+	r.Use(injectAPIKey(11))
+	r.POST("/v1/images/edits", EditHandler(svc, guard))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("prompt", "x")
+	_ = mw.WriteField("n", "1")
+	writeImagePart(t, mw, "image", "x.png", "image/png", pngBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Callback-Url", "http://192.168.1.1/cb")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid_callback_url") {
+		t.Fatalf("body should mention invalid_callback_url: %s", w.Body.String())
+	}
+	if guard.got != "http://192.168.1.1/cb" {
+		t.Fatalf("guard not invoked: %q", guard.got)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/api/... -run "TestGenerationHandler|TestEditHandler" -count=1`
+Expected: FAIL — `GenerationHandler` and `EditHandler` only take one argument, `stubGuard` undefined uses, signature mismatch.
+
+- [ ] **Step 3: Implement updated handlers + server wiring**
+
+Replace `internal/api/server.go` with:
+
+```go
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+type FileFinder interface {
+	GetByID(ctx context.Context, id task.FileID) (*mysqlrepo.File, error)
+}
+
+type LocalFiles interface {
+	Open(path string) (io.ReadCloser, error)
+}
+
+// CallbackGuard validates a user-supplied callback URL before we accept the
+// task. Implementations must reject SSRF-prone URLs (loopback, private,
+// link-local) and any non-http/https schemes.
+type CallbackGuard interface {
+	Validate(rawURL string) error
+}
+
+type Deps struct {
+	Registry      *prometheus.Registry
+	Metrics       *metrics.Metrics
+	APIKeys       APIKeyFinder
+	RateLimiter   *ratelimit.Limiter
+	TaskService   TaskService
+	Files         FileFinder
+	LocalFiles    LocalFiles
+	CallbackGuard CallbackGuard
+}
+
+func NewServer(d Deps) http.Handler {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	r.GET("/metrics", gin.WrapH(metrics.Handler(d.Registry)))
+
+	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
+		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
+		v1.POST("/images/generations", GenerationHandler(d.TaskService, d.CallbackGuard))
+		v1.POST("/images/edits", EditHandler(d.TaskService, d.CallbackGuard))
+		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
+		if d.Files != nil && d.LocalFiles != nil {
+			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))
+		}
+	}
+
+	return r
+}
+```
+
+Replace `internal/api/handler_generation.go` with:
+
+```go
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/baixuejie/image-2/internal/apperr"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+type TaskService interface {
+	CreateTask(ctx context.Context, req task.CreateRequest) (*task.Task, error)
+	QueryTask(ctx context.Context, id task.TaskID) (*task.Task, error)
+}
+
+type generationRequest struct {
+	Model          string `json:"model"`
+	Prompt         string `json:"prompt"`
+	N              int    `json:"n"`
+	Size           string `json:"size"`
+	Quality        string `json:"quality"`
+	Background     string `json:"background"`
+	OutputFormat   string `json:"output_format"`
+	ResponseFormat string `json:"response_format"`
+	Style          string `json:"style"`
+	User           string `json:"user"`
+}
+
+var allowedSizes = map[string]struct{}{
+	"1024x1024": {}, "1024x1536": {}, "1536x1024": {}, "auto": {},
+}
+
+func GenerationHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var body generationRequest
+		if err := c.ShouldBindJSON(&body); err != nil {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed JSON body.", ""))
+			return
+		}
+		if len(body.Prompt) == 0 {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is required.", "prompt"))
+			return
+		}
+		if len(body.Prompt) > 4000 {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is too long.", "prompt"))
+			return
+		}
+		if body.N == 0 {
+			body.N = 1
+		}
+		if body.N < 1 || body.N > 10 {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_n", "n must be in [1,10].", "n"))
+			return
+		}
+		if body.Size == "" {
+			body.Size = "1024x1024"
+		}
+		if _, ok := allowedSizes[body.Size]; !ok {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_size", "size not supported.", "size"))
+			return
+		}
+		callbackURL := c.GetHeader("X-Callback-Url")
+		if callbackURL != "" && guard != nil {
+			if err := guard.Validate(callbackURL); err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_callback_url", "callback url is not allowed: "+err.Error(), "X-Callback-Url"))
+				return
+			}
+		}
+		k, _ := APIKeyFromContext(c)
+		raw, _ := json.Marshal(body)
+
+		t, err := svc.CreateTask(c.Request.Context(), task.CreateRequest{
+			APIKeyID:       k.ID,
+			Type:           task.TypeGeneration,
+			RequestPayload: raw,
+			CallbackURL:    callbackURL,
+			CallbackSecret: c.GetHeader("X-Callback-Secret"),
+		})
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to create task.", ""))
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+	}
+}
+```
+
+Replace `internal/api/handler_edit.go` with:
+
+```go
+package api
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/baixuejie/image-2/internal/apperr"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	editMaxImages       = 10
+	editMaxBytesPerFile = 10 << 20 // 10 MiB
+	editMaxMemory       = 64 << 20 // 64 MiB
+)
+
+var allowedEditMIMEs = map[string]struct{}{
+	"image/png":  {},
+	"image/jpeg": {},
+	"image/webp": {},
+}
+
+func EditHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := c.Request.ParseMultipartForm(editMaxMemory); err != nil {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed multipart body.", ""))
+			return
+		}
+		form := c.Request.MultipartForm
+		if form == nil {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_request", "Malformed multipart body.", ""))
+			return
+		}
+
+		prompt := c.PostForm("prompt")
+		if prompt == "" {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is required.", "prompt"))
+			return
+		}
+		if len(prompt) > 4000 {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_prompt", "prompt is too long.", "prompt"))
+			return
+		}
+
+		n := 1
+		if v := c.PostForm("n"); v != "" {
+			parsed, err := strconv.Atoi(v)
+			if err != nil || parsed < 1 || parsed > 10 {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_n", "n must be in [1,10].", "n"))
+				return
+			}
+			n = parsed
+		}
+
+		size := c.PostForm("size")
+		if size == "" {
+			size = "1024x1024"
+		}
+		if _, ok := allowedSizes[size]; !ok {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_size", "size not supported.", "size"))
+			return
+		}
+
+		files := form.File["image"]
+		if len(files) == 0 || len(files) > editMaxImages {
+			renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "image must contain 1-10 files.", "image"))
+			return
+		}
+
+		imageBytes := make([][]byte, 0, len(files))
+		imageMIMEs := make([]string, 0, len(files))
+		for _, fh := range files {
+			if fh.Size > editMaxBytesPerFile {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "image exceeds 10MB.", "image"))
+				return
+			}
+			f, err := fh.Open()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "failed to open image.", "image"))
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image", "failed to read image.", "image"))
+				return
+			}
+			head := data
+			if len(head) > 512 {
+				head = head[:512]
+			}
+			sniffed := http.DetectContentType(head)
+			if _, ok := allowedEditMIMEs[sniffed]; !ok {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image_type", "image content-type not supported.", "image"))
+				return
+			}
+			declared := fh.Header.Get("Content-Type")
+			if declared != "" && declared != sniffed {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_image_type", "image content-type mismatches actual bytes.", "image"))
+				return
+			}
+			imageBytes = append(imageBytes, data)
+			imageMIMEs = append(imageMIMEs, sniffed)
+		}
+
+		var maskB64 string
+		var maskMIME string
+		if maskFiles := form.File["mask"]; len(maskFiles) > 0 {
+			mh := maskFiles[0]
+			if mh.Size > editMaxBytesPerFile {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "mask exceeds 10MB.", "mask"))
+				return
+			}
+			f, err := mh.Open()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "failed to open mask.", "mask"))
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask", "failed to read mask.", "mask"))
+				return
+			}
+			head := data
+			if len(head) > 512 {
+				head = head[:512]
+			}
+			sniffed := http.DetectContentType(head)
+			if _, ok := allowedEditMIMEs[sniffed]; !ok {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask_type", "mask content-type not supported.", "mask"))
+				return
+			}
+			declared := mh.Header.Get("Content-Type")
+			if declared != "" && declared != sniffed {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_mask_type", "mask content-type mismatches actual bytes.", "mask"))
+				return
+			}
+			maskB64 = base64.StdEncoding.EncodeToString(data)
+			maskMIME = sniffed
+		}
+
+		callbackURL := c.GetHeader("X-Callback-Url")
+		if callbackURL != "" && guard != nil {
+			if err := guard.Validate(callbackURL); err != nil {
+				renderErr(c, apperr.New(400, "invalid_request_error", "invalid_callback_url", "callback url is not allowed: "+err.Error(), "X-Callback-Url"))
+				return
+			}
+		}
+
+		b64Images := make([]string, 0, len(imageBytes))
+		for _, b := range imageBytes {
+			b64Images = append(b64Images, base64.StdEncoding.EncodeToString(b))
+		}
+
+		payload := map[string]any{
+			"model":         c.PostForm("model"),
+			"prompt":        prompt,
+			"n":             n,
+			"size":          size,
+			"quality":       c.PostForm("quality"),
+			"background":    c.PostForm("background"),
+			"output_format": c.PostForm("output_format"),
+			"images":        b64Images,
+			"image_mimes":   imageMIMEs,
+			"mask":          maskB64,
+			"mask_mime":     maskMIME,
+		}
+		raw, _ := json.Marshal(payload)
+
+		k, _ := APIKeyFromContext(c)
+		t, err := svc.CreateTask(c.Request.Context(), task.CreateRequest{
+			APIKeyID:       k.ID,
+			Type:           task.TypeEdit,
+			RequestPayload: raw,
+			CallbackURL:    callbackURL,
+			CallbackSecret: c.GetHeader("X-Callback-Secret"),
+		})
+		if err != nil {
+			renderErr(c, apperr.New(500, "server_error", "internal_error", "failed to create task.", ""))
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+	}
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/api/... -run "TestGenerationHandler|TestEditHandler" -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/api/server.go internal/api/handler_generation.go internal/api/handler_edit.go internal/api/handler_generation_test.go internal/api/handler_edit_test.go
+git commit -m "feat(api): plumb callback url guard into generation+edit handlers"
+```
+
+---
+
+### Task 5.4: Processor enqueues callback on terminal state
+
+**Files:**
+- Modify: `internal/worker/processor.go` (add `CallbackEnq` field + `CallbackEnqueuer` interface; trigger enqueue on terminal state)
+- Modify: `internal/worker/processor_test.go` (add `TestProcessor_EnqueuesCallback` covering success path, failure path, and missing-callback opt-out)
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `internal/worker/processor_test.go`:
+
+```go
+type fakeCallbackEnq struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeCallbackEnq) Publish(_ context.Context, taskID string) (string, error) {
+	f.calls = append(f.calls, taskID)
+	return "1-0", f.err
+}
+
+func TestProcessor_EnqueuesCallback(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1, "size": "1024x1024"})
+
+	t.Run("success path enqueues", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_ok", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 1 || enq.calls[0] != string(tk.ID) {
+			t.Fatalf("expected 1 enqueue with %s, got %v", tk.ID, enq.calls)
+		}
+	})
+
+	t.Run("failure path also enqueues", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_fail", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		up := &fakeUpstream{err: wrap4xx()}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 1 || enq.calls[0] != string(tk.ID) {
+			t.Fatalf("expected 1 enqueue on failure, got %v", enq.calls)
+		}
+	})
+
+	t.Run("no callback url means no enqueue", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_none", Type: task.TypeGeneration, RequestPayload: body}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 0 {
+			t.Fatalf("expected no enqueue, got %v", enq.calls)
+		}
+	})
+
+	t.Run("publish error is swallowed", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_pub_err", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{err: errors.New("redis down")}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("publish error must be swallowed, got %v", err)
+		}
+		if len(enq.calls) != 1 {
+			t.Fatalf("expected 1 enqueue attempt, got %v", enq.calls)
+		}
+	})
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/worker/... -run TestProcessor_EnqueuesCallback -count=1`
+Expected: FAIL — `Processor.CallbackEnq` undefined.
+
+- [ ] **Step 3: Implement `internal/worker/processor.go`**
+
+Replace the body of `internal/worker/processor.go` with:
+
+```go
+package worker
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+)
+
+type taskRepo interface {
+	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+	UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error
+	UpdateSuccess(ctx context.Context, id task.TaskID, resultJSON []byte, finishedAt time.Time) error
+	UpdateFailed(ctx context.Context, id task.TaskID, errorJSON []byte, finishedAt time.Time) error
+}
+
+type fileRepo interface {
+	Insert(ctx context.Context, f *mysqlrepo.File) error
+}
+
+type localStore interface {
+	Save(ctx context.Context, fileID task.FileID, ext string, content io.Reader) (string, int64, error)
+}
+
+type upstreamClient interface {
+	Generate(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error)
+	Edit(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error)
+}
+
+type Clock interface {
+	Now() time.Time
+	Sleep(d time.Duration)
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time        { return time.Now() }
+func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
+
+// CallbackEnqueuer is the subset of queue.Producer used to publish a callback
+// job on the dedicated callback stream. Implemented by *queue.Producer.
+type CallbackEnqueuer interface {
+	Publish(ctx context.Context, taskID string) (string, error)
+}
+
+type Processor struct {
+	Tasks         taskRepo
+	Files         fileRepo
+	Store         localStore
+	Upstream      upstreamClient
+	Clock         Clock
+	FileURLPrefix string
+	MaxRetries    int
+	Backoffs      []time.Duration
+	CallbackEnq   CallbackEnqueuer
+}
+
+func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamClient, fileURLPrefix string) *Processor {
+	return &Processor{
+		Tasks:         tasks,
+		Files:         files,
+		Store:         store,
+		Upstream:      up,
+		Clock:         realClock{},
+		FileURLPrefix: fileURLPrefix,
+		MaxRetries:    2,
+		Backoffs:      []time.Duration{5 * time.Second, 30 * time.Second},
+	}
+}
+
+type editPayload struct {
+	Model        string   `json:"model"`
+	Prompt       string   `json:"prompt"`
+	N            int      `json:"n"`
+	Size         string   `json:"size,omitempty"`
+	Quality      string   `json:"quality,omitempty"`
+	Background   string   `json:"background,omitempty"`
+	OutputFormat string   `json:"output_format,omitempty"`
+	Images       []string `json:"images"`
+	ImageMimes   []string `json:"image_mimes"`
+	Mask         string   `json:"mask,omitempty"`
+	MaskMime     string   `json:"mask_mime,omitempty"`
+}
+
+func (p *Processor) Process(ctx context.Context, id task.TaskID) error {
+	t, err := p.Tasks.GetByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("get task: %w", err)
+	}
+	if err := p.Tasks.UpdateRunning(ctx, t.ID, p.Clock.Now()); err != nil {
+		return fmt.Errorf("mark running: %w", err)
+	}
+	var procErr error
+	switch t.Type {
+	case task.TypeEdit:
+		procErr = p.processEdit(ctx, t)
+	default:
+		procErr = p.processGeneration(ctx, t)
+	}
+	// Terminal state reached when procErr == nil. Phase 5 callbacks: enqueue
+	// here so the dedicated callback worker can pick it up. Publish failures
+	// are logged-and-ignored — durability is owned by MySQL terminal state,
+	// the callback queue is reapable independently.
+	if procErr == nil && t.CallbackURL != "" && p.CallbackEnq != nil {
+		if _, err := p.CallbackEnq.Publish(ctx, string(t.ID)); err != nil {
+			// best-effort; intentionally swallowed
+			_ = err
+		}
+	}
+	return procErr
+}
+
+func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
+	var req upstream.GenerateRequest
+	if err := json.Unmarshal(t.RequestPayload, &req); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"type": "invalid_request_error", "code": "invalid_request",
+				"message": "stored request payload is invalid: " + err.Error(),
+			},
+		})
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+
+	resp, err := p.callWithRetry(ctx, req)
+	if err != nil {
+		body := buildErrorPayload(err)
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	return p.persistResult(ctx, t.ID, req.OutputFormat, resp)
+}
+
+func (p *Processor) processEdit(ctx context.Context, t *task.Task) error {
+	var ep editPayload
+	if err := json.Unmarshal(t.RequestPayload, &ep); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"type": "invalid_request_error", "code": "invalid_request",
+				"message": "stored request payload is invalid: " + err.Error(),
+			},
+		})
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	if ep.N == 0 {
+		ep.N = 1
+	}
+	images := make([][]byte, 0, len(ep.Images))
+	for i, b64 := range ep.Images {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "invalid_request_error", "code": "invalid_request",
+					"message": fmt.Sprintf("decode image #%d: %s", i, err.Error()),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		images = append(images, decoded)
+	}
+	var mask []byte
+	if ep.Mask != "" {
+		decoded, err := base64.StdEncoding.DecodeString(ep.Mask)
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "invalid_request_error", "code": "invalid_request",
+					"message": "decode mask: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+			return nil
+		}
+		mask = decoded
+	}
+
+	req := upstream.EditRequest{
+		Model: ep.Model, Prompt: ep.Prompt, N: ep.N, Size: ep.Size,
+		Quality: ep.Quality, Background: ep.Background, OutputFormat: ep.OutputFormat,
+		Images: images, ImageMimes: ep.ImageMimes, Mask: mask, MaskMime: ep.MaskMime,
+	}
+	resp, err := p.callEditWithRetry(ctx, req)
+	if err != nil {
+		body := buildErrorPayload(err)
+		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
+		return nil
+	}
+	return p.persistResult(ctx, t.ID, ep.OutputFormat, resp)
+}
+
+func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outputFormat string, resp *upstream.GenerateResponse) error {
+	data := make([]map[string]any, 0, len(resp.Images))
+	for i, img := range resp.Images {
+		fid := task.NewFileID()
+		ext := pickExt(outputFormat)
+		path, size, err := p.Store.Save(ctx, fid, ext, bytesReader(img))
+		if err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to persist image: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, taskID, body, p.Clock.Now())
+			return nil
+		}
+		if err := p.Files.Insert(ctx, &mysqlrepo.File{
+			FileID:      fid,
+			TaskID:      taskID,
+			IndexInTask: i,
+			LocalPath:   path,
+			MimeType:    mimeFor(ext),
+			SizeBytes:   size,
+			CreatedAt:   p.Clock.Now(),
+		}); err != nil {
+			body, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type": "server_error", "code": "internal_error",
+					"message": "failed to record file: " + err.Error(),
+				},
+			})
+			_ = p.Tasks.UpdateFailed(ctx, taskID, body, p.Clock.Now())
+			return nil
+		}
+		data = append(data, map[string]any{"url": p.FileURLPrefix + "/" + string(fid)})
+	}
+	resultJSON, _ := json.Marshal(map[string]any{
+		"created": resp.Created,
+		"data":    data,
+	})
+	return p.Tasks.UpdateSuccess(ctx, taskID, resultJSON, p.Clock.Now())
+}
+
+func (p *Processor) callWithRetry(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+	var lastErr error
+	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
+		resp, err := p.Upstream.Generate(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if errors.Is(err, upstream.Err4xx) {
+			return nil, err
+		}
+		if !errors.Is(err, upstream.Err5xx) && !errors.Is(err, upstream.ErrTimeout) {
+			return nil, err
+		}
+		if attempt >= p.MaxRetries {
+			break
+		}
+		wait := p.Backoffs[minInt(attempt, len(p.Backoffs)-1)]
+		p.Clock.Sleep(wait)
+	}
+	return nil, lastErr
+}
+
+func (p *Processor) callEditWithRetry(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
+	var lastErr error
+	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
+		resp, err := p.Upstream.Edit(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if errors.Is(err, upstream.Err4xx) {
+			return nil, err
+		}
+		if !errors.Is(err, upstream.Err5xx) && !errors.Is(err, upstream.ErrTimeout) {
+			return nil, err
+		}
+		if attempt >= p.MaxRetries {
+			break
+		}
+		wait := p.Backoffs[minInt(attempt, len(p.Backoffs)-1)]
+		p.Clock.Sleep(wait)
+	}
+	return nil, lastErr
+}
+
+func buildErrorPayload(err error) []byte {
+	typeStr := "server_error"
+	code := "upstream_error"
+	if errors.Is(err, upstream.Err4xx) {
+		typeStr = "invalid_request_error"
+	}
+	if errors.Is(err, upstream.ErrTimeout) {
+		code = "upstream_timeout"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    typeStr,
+			"code":    code,
+			"message": err.Error(),
+		},
+	})
+	return body
+}
+
+func pickExt(out string) string {
+	switch out {
+	case "jpeg", "jpg":
+		return "jpg"
+	case "webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func mimeFor(ext string) string {
+	switch ext {
+	case "jpg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/worker/... -run TestProcessor -count=1 -v`
+Expected: PASS (existing tests + new TestProcessor_EnqueuesCallback subtests).
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/worker/processor.go internal/worker/processor_test.go
+git commit -m "feat(worker): enqueue callback job on terminal state"
+```
+
+---
+
+### Task 5.5: Callback HTTP sender
+
+**Files:**
+- Create: `internal/callback/sender.go` (fetches the task, builds the same async envelope the GET endpoint returns, signs, POSTs with retries)
+- Create: `internal/callback/sender_test.go`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `internal/callback/sender_test.go`:
+
+```go
+package callback
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+type stubFinder struct {
+	t   *task.Task
+	err error
+}
+
+func (s *stubFinder) GetByID(_ context.Context, _ task.TaskID) (*task.Task, error) {
+	return s.t, s.err
+}
+
+type fakeSenderClock struct {
+	now    time.Time
+	Sleeps []time.Duration
+}
+
+func (c *fakeSenderClock) Now() time.Time { return c.now }
+func (c *fakeSenderClock) Sleep(d time.Duration) {
+	c.Sleeps = append(c.Sleeps, d)
+	c.now = c.now.Add(d)
+}
+
+func newSenderForTest(t *testing.T, finder TaskFinder, url string) (*Sender, *fakeSenderClock) {
+	t.Helper()
+	clk := &fakeSenderClock{now: time.Unix(1748428800, 0)}
+	s := &Sender{
+		Tasks:    finder,
+		Client:   &http.Client{Timeout: 5 * time.Second},
+		Backoffs: []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute},
+		Clock:    clk,
+	}
+	_ = url
+	return s, clk
+}
+
+func TestSender_Send_Success_OneRequestSignedBody(t *testing.T) {
+	var (
+		gotSig    string
+		gotBody   []byte
+		callCount int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&callCount, 1)
+		gotSig = r.Header.Get("X-Signature")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_ok",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: []byte(`{"created":1,"data":[{"url":"https://h/v1/files/img_x"}]}`),
+		CallbackURL:   srv.URL,
+		CallbackSecret: "topsecret",
+	}
+	s, _ := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+
+	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got := atomic.LoadInt32(&callCount); got != 1 {
+		t.Fatalf("expected 1 request, got %d", got)
+	}
+	if !strings.Contains(string(gotBody), `"task_id":"img_ok"`) {
+		t.Fatalf("body missing task_id: %s", gotBody)
+	}
+	if gotSig == "" {
+		t.Fatalf("X-Signature header missing")
+	}
+	mac := hmac.New(sha256.New, []byte("topsecret"))
+	mac.Write(gotBody)
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotSig != want {
+		t.Fatalf("signature mismatch:\n got %q\nwant %q", gotSig, want)
+	}
+}
+
+func TestSender_Send_RetriesOn500ThenSucceeds(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_retry",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: []byte(`{"created":1,"data":[]}`),
+		CallbackURL:   srv.URL,
+	}
+	s, clk := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+
+	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("expected 3 requests, got %d", got)
+	}
+	if len(clk.Sleeps) != 2 {
+		t.Fatalf("expected 2 sleeps, got %v", clk.Sleeps)
+	}
+	if clk.Sleeps[0] != 1*time.Second || clk.Sleeps[1] != 5*time.Second {
+		t.Fatalf("sleep schedule = %v want [1s 5s]", clk.Sleeps)
+	}
+}
+
+func TestSender_Send_GivesUpAfterAllRetriesAndSwallows(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_dead",
+		Status:        task.StatusFailed,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ErrorPayload:  []byte(`{"error":{"type":"server_error","code":"upstream_error","message":"x"}}`),
+		CallbackURL:   srv.URL,
+	}
+	s, clk := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+
+	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
+		t.Fatalf("Send must return nil so consumer XACKs: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != int32(len(s.Backoffs)+1) {
+		t.Fatalf("expected %d attempts, got %d", len(s.Backoffs)+1, got)
+	}
+	if len(clk.Sleeps) != len(s.Backoffs) {
+		t.Fatalf("expected %d sleeps, got %d", len(s.Backoffs), len(clk.Sleeps))
+	}
+}
+
+func TestSender_Send_NoSecretMeansNoSignatureHeader(t *testing.T) {
+	gotSig := "x"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSig = r.Header.Get("X-Signature")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tk := &task.Task{
+		ID:            "img_unsigned",
+		Status:        task.StatusSuccess,
+		CreatedAt:     time.Unix(1748428800, 0),
+		ResultPayload: []byte(`{"created":1,"data":[]}`),
+		CallbackURL:   srv.URL,
+	}
+	s, _ := newSenderForTest(t, &stubFinder{t: tk}, srv.URL)
+
+	if err := s.Send(context.Background(), string(tk.ID)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if gotSig != "" {
+		t.Fatalf("expected empty X-Signature, got %q", gotSig)
+	}
+}
+
+func TestNewSender_AppliesDefaults(t *testing.T) {
+	s := NewSender(&stubFinder{}, &http.Client{Timeout: time.Second})
+	if len(s.Backoffs) != 5 {
+		t.Fatalf("default backoffs len = %d", len(s.Backoffs))
+	}
+	want := []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+	for i, d := range want {
+		if s.Backoffs[i] != d {
+			t.Fatalf("Backoffs[%d] = %v want %v", i, s.Backoffs[i], d)
+		}
+	}
+	if s.Clock == nil {
+		t.Fatal("Clock must default to non-nil")
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/callback/... -run TestSender -count=1`
+Expected: FAIL — `Sender`, `TaskFinder`, `Clock`, `NewSender` undefined.
+
+- [ ] **Step 3: Implement `internal/callback/sender.go`**
+
+```go
+package callback
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/task"
+)
+
+// TaskFinder is the read-only subset of the MySQL task repo the sender needs.
+type TaskFinder interface {
+	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+}
+
+// Clock is injected so tests don't actually sleep between retries.
+type Clock interface {
+	Now() time.Time
+	Sleep(d time.Duration)
+}
+
+type realSenderClock struct{}
+
+func (realSenderClock) Now() time.Time        { return time.Now() }
+func (realSenderClock) Sleep(d time.Duration) { time.Sleep(d) }
+
+// DefaultBackoffs is the spec-mandated retry schedule for callback POSTs.
+var DefaultBackoffs = []time.Duration{
+	1 * time.Second,
+	5 * time.Second,
+	30 * time.Second,
+	2 * time.Minute,
+	10 * time.Minute,
+}
+
+// Sender posts terminal task envelopes to user-provided callback URLs.
+// Each POST is signed (when a secret is present) and retried per Backoffs.
+type Sender struct {
+	Tasks    TaskFinder
+	Client   *http.Client
+	Backoffs []time.Duration
+	Clock    Clock
+}
+
+// NewSender returns a Sender with the spec defaults applied. If client is
+// nil, a 10s-timeout client is substituted.
+func NewSender(tasks TaskFinder, client *http.Client) *Sender {
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	return &Sender{
+		Tasks:    tasks,
+		Client:   client,
+		Backoffs: append([]time.Duration(nil), DefaultBackoffs...),
+		Clock:    realSenderClock{},
+	}
+}
+
+// buildEnvelope mirrors internal/api.wrapEnvelope so the callback body is
+// byte-equivalent to GET /v1/tasks/:id. We deliberately do NOT import the api
+// package to keep callback independent of HTTP concerns.
+func buildEnvelope(t *task.Task) []byte {
+	var payload []byte
+	switch {
+	case len(t.ResultPayload) > 0:
+		payload = t.ResultPayload
+	case len(t.ErrorPayload) > 0:
+		payload = t.ErrorPayload
+	}
+	merged := map[string]any{}
+	if len(payload) > 0 {
+		_ = json.Unmarshal(payload, &merged)
+	}
+	merged["task_id"] = t.ID
+	merged["status"] = t.Status
+	merged["created"] = t.CreatedAt.Unix()
+	if _, ok := merged["data"]; !ok && len(t.ErrorPayload) == 0 {
+		merged["data"] = []any{}
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		fallback, _ := json.Marshal(map[string]any{
+			"task_id": t.ID,
+			"status":  t.Status,
+			"created": t.CreatedAt.Unix(),
+			"data":    []any{},
+		})
+		return fallback
+	}
+	return out
+}
+
+// Send fetches the task, builds the async envelope, signs the body, then POSTs
+// to t.CallbackURL with up to len(Backoffs)+1 attempts. Network errors and 5xx
+// responses are retried on the configured schedule. 2xx stops immediately.
+// Send always returns nil after the final attempt so the queue consumer XACKs
+// — durability of the terminal state lives in MySQL, not in the callback PEL.
+func (s *Sender) Send(ctx context.Context, taskID string) error {
+	if s.Clock == nil {
+		s.Clock = realSenderClock{}
+	}
+	if len(s.Backoffs) == 0 {
+		s.Backoffs = append([]time.Duration(nil), DefaultBackoffs...)
+	}
+	if s.Client == nil {
+		s.Client = &http.Client{Timeout: 10 * time.Second}
+	}
+
+	t, err := s.Tasks.GetByID(ctx, task.TaskID(taskID))
+	if err != nil {
+		// Cannot rebuild the envelope — there's nothing useful to retry.
+		return nil
+	}
+	if t.CallbackURL == "" {
+		return nil
+	}
+	body := buildEnvelope(t)
+	sig := Sign(t.CallbackSecret, body)
+
+	attempts := len(s.Backoffs) + 1
+	for i := 0; i < attempts; i++ {
+		ok, retriable := s.attempt(ctx, t.CallbackURL, body, sig)
+		if ok {
+			return nil
+		}
+		if !retriable {
+			return nil
+		}
+		if i >= len(s.Backoffs) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		s.Clock.Sleep(s.Backoffs[i])
+	}
+	return nil
+}
+
+// attempt returns (ok, retriable). ok=true means a 2xx response. retriable
+// is true for transport errors and 5xx; false for 4xx (we don't keep hammering
+// a broken endpoint that's actively rejecting).
+func (s *Sender) attempt(ctx context.Context, url string, body []byte, sig string) (bool, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "image-2-callback/1.0")
+	if sig != "" {
+		req.Header.Set("X-Signature", sig)
+	}
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return false, true
+	}
+	defer resp.Body.Close()
+	// Drain the body so connections can be reused.
+	_, _ = bytes.NewBuffer(nil).ReadFrom(resp.Body)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, false
+	}
+	if resp.StatusCode >= 500 {
+		return false, true
+	}
+	// 3xx/4xx: don't retry, but log via returned err shape if needed.
+	_ = fmt.Sprintf // keep fmt imported for future structured logging
+	return false, false
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go test ./internal/callback/... -run TestSender -count=1 -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add internal/callback/sender.go internal/callback/sender_test.go
+git commit -m "feat(callback): http sender with signed body and retries"
+```
+
+---
+
+### Task 5.6: Wire Phase 5 + verify + tag
+
+**Files:**
+- Modify: `internal/config/config.go` (add `Callback CallbackConfig` with `PoolSize int`)
+- Modify: `internal/config/config_test.go` (extend YAML fixture + assert PoolSize)
+- Modify: `cmd/server/main.go` (build callback producer/consumer/sender, plumb guard into api.Deps, add graceful shutdown for callback context)
+
+- [ ] **Step 1: Write the failing test**
+
+Replace `internal/config/config_test.go` with:
+
+```go
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestLoad_FromYAML(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	body := []byte(`
+server:
+  addr: ":9090"
+  read_timeout: 5s
+  write_timeout: 5s
+mysql:
+  dsn: "u:p@tcp(127.0.0.1:3306)/db"
+  max_open_conns: 10
+  max_idle_conns: 2
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+worker:
+  pool_size: 4
+  upstream_timeout: 1m
+  retry_max: 1
+storage:
+  local:
+    base_dir: "/tmp/x"
+    file_url_prefix: "http://h/v1/files"
+upstream:
+  base_url: "http://up"
+  api_key: ""
+reaper:
+  pending_timeout: 30s
+  pel_timeout: 5m
+callback:
+  pool_size: 6
+log:
+  level: "debug"
+`)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Addr != ":9090" {
+		t.Errorf("Server.Addr = %q", cfg.Server.Addr)
+	}
+	if cfg.Server.ReadTimeout != 5*time.Second {
+		t.Errorf("Server.ReadTimeout = %v", cfg.Server.ReadTimeout)
+	}
+	if cfg.Worker.PoolSize != 4 {
+		t.Errorf("Worker.PoolSize = %d", cfg.Worker.PoolSize)
+	}
+	if cfg.Storage.Local.BaseDir != "/tmp/x" {
+		t.Errorf("Storage.Local.BaseDir = %q", cfg.Storage.Local.BaseDir)
+	}
+	if cfg.Callback.PoolSize != 6 {
+		t.Errorf("Callback.PoolSize = %d, want 6", cfg.Callback.PoolSize)
+	}
+}
+
+func TestLoad_EnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	body := []byte(`
+server:
+  addr: ":8080"
+  read_timeout: 30s
+  write_timeout: 30s
+mysql:
+  dsn: "x"
+  max_open_conns: 1
+  max_idle_conns: 1
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+worker:
+  pool_size: 1
+  upstream_timeout: 1m
+  retry_max: 0
+storage:
+  local:
+    base_dir: "/tmp"
+    file_url_prefix: "http://h"
+upstream:
+  base_url: "http://up"
+  api_key: ""
+reaper:
+  pending_timeout: 1s
+  pel_timeout: 1m
+callback:
+  pool_size: 0
+log:
+  level: "info"
+`)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IMAGE2_UPSTREAM_API_KEY", "secret-from-env")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Upstream.APIKey != "secret-from-env" {
+		t.Errorf("Upstream.APIKey = %q, want override from env", cfg.Upstream.APIKey)
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify red**
+
+Run: `go test ./internal/config/... -run TestLoad -count=1`
+Expected: FAIL — `cfg.Callback.PoolSize` undefined (no `Callback` field on `Config`).
+
+- [ ] **Step 3: Implement config + main wiring**
+
+Replace `internal/config/config.go` with:
+
+```go
+package config
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/viper"
+)
+
+type Config struct {
+	Server   ServerConfig   `mapstructure:"server"`
+	MySQL    MySQLConfig    `mapstructure:"mysql"`
+	Redis    RedisConfig    `mapstructure:"redis"`
+	Worker   WorkerConfig   `mapstructure:"worker"`
+	Storage  StorageConfig  `mapstructure:"storage"`
+	Upstream UpstreamConfig `mapstructure:"upstream"`
+	Reaper   ReaperConfig   `mapstructure:"reaper"`
+	Callback CallbackConfig `mapstructure:"callback"`
+	Log      LogConfig      `mapstructure:"log"`
+}
+
+type ServerConfig struct {
+	Addr         string        `mapstructure:"addr"`
+	ReadTimeout  time.Duration `mapstructure:"read_timeout"`
+	WriteTimeout time.Duration `mapstructure:"write_timeout"`
+}
+
+type MySQLConfig struct {
+	DSN          string `mapstructure:"dsn"`
+	MaxOpenConns int    `mapstructure:"max_open_conns"`
+	MaxIdleConns int    `mapstructure:"max_idle_conns"`
+}
+
+type RedisConfig struct {
+	Addr     string `mapstructure:"addr"`
+	DB       int    `mapstructure:"db"`
+	Password string `mapstructure:"password"`
+}
+
+type WorkerConfig struct {
+	PoolSize        int           `mapstructure:"pool_size"`
+	UpstreamTimeout time.Duration `mapstructure:"upstream_timeout"`
+	RetryMax        int           `mapstructure:"retry_max"`
+}
+
+type StorageConfig struct {
+	Local LocalStorageConfig `mapstructure:"local"`
+}
+
+type LocalStorageConfig struct {
+	BaseDir       string `mapstructure:"base_dir"`
+	FileURLPrefix string `mapstructure:"file_url_prefix"`
+}
+
+type UpstreamConfig struct {
+	BaseURL string `mapstructure:"base_url"`
+	APIKey  string `mapstructure:"api_key"`
+}
+
+type ReaperConfig struct {
+	PendingTimeout time.Duration `mapstructure:"pending_timeout"`
+	PELTimeout     time.Duration `mapstructure:"pel_timeout"`
+}
+
+// CallbackConfig controls the pool of workers that POST callbacks back to
+// user-supplied URLs.
+type CallbackConfig struct {
+	PoolSize int `mapstructure:"pool_size"`
+}
+
+type LogConfig struct {
+	Level string `mapstructure:"level"`
+}
+
+func Load(path string) (*Config, error) {
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.SetEnvPrefix("IMAGE2")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	if err := v.ReadInConfig(); err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		return nil, fmt.Errorf("unmarshal config: %w", err)
+	}
+	return &cfg, nil
+}
+```
+
+Replace `cmd/server/main.go` with:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/baixuejie/image-2/internal/api"
+	"github.com/baixuejie/image-2/internal/callback"
+	"github.com/baixuejie/image-2/internal/config"
+	applog "github.com/baixuejie/image-2/internal/log"
+	"github.com/baixuejie/image-2/internal/metrics"
+	"github.com/baixuejie/image-2/internal/queue"
+	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/storage/localfile"
+	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
+	"github.com/baixuejie/image-2/internal/storage/redisx"
+	"github.com/baixuejie/image-2/internal/task"
+	"github.com/baixuejie/image-2/internal/upstream"
+	"github.com/baixuejie/image-2/internal/worker"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+)
+
+const (
+	mainStream     = "image:queue"
+	mainGroup      = "workers"
+	callbackStream = "image:callback:queue"
+	callbackGroup  = "callback-workers"
+)
+
+func main() {
+	cfgPath := flag.String("config", "configs/config.yaml", "path to config file")
+	flag.Parse()
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		stderr("load config: " + err.Error())
+		os.Exit(1)
+	}
+	logger, err := applog.New(cfg.Log.Level)
+	if err != nil {
+		stderr("init logger: " + err.Error())
+		os.Exit(1)
+	}
+	defer logger.Sync()
+
+	db, err := mysqlrepo.Open(cfg.MySQL.DSN, cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	if err != nil {
+		logger.Fatal("open mysql", zap.Error(err))
+	}
+	defer db.Close()
+
+	rdb, err := redisx.New(redisx.Config{Addr: cfg.Redis.Addr, Password: cfg.Redis.Password, DB: cfg.Redis.DB})
+	if err != nil {
+		logger.Fatal("open redis", zap.Error(err))
+	}
+	defer rdb.Close()
+
+	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
+	taskRepo := mysqlrepo.NewTaskRepo(db)
+	fileRepo := mysqlrepo.NewFileRepo(db)
+	limiter := ratelimit.New(rdb)
+	producer := queue.NewProducer(rdb, mainStream)
+	svc := task.NewService(taskRepo, producer)
+	store := localfile.New(cfg.Storage.Local.BaseDir)
+	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
+	processor := worker.NewProcessor(taskRepo, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
+
+	callbackProducer := queue.NewProducer(rdb, callbackStream)
+	processor.CallbackEnq = callbackProducer
+
+	callbackGuard := callback.NewValidator()
+	callbackSender := callback.NewSender(taskRepo, &http.Client{Timeout: 10 * time.Second})
+
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+
+	handler := api.NewServer(api.Deps{
+		Registry:      reg,
+		Metrics:       m,
+		APIKeys:       apiKeyRepo,
+		RateLimiter:   limiter,
+		TaskService:   svc,
+		Files:         fileRepo,
+		LocalFiles:    store,
+		CallbackGuard: callbackGuard,
+	})
+
+	srv := &http.Server{
+		Addr:         cfg.Server.Addr,
+		Handler:      handler,
+		ReadTimeout:  cfg.Server.ReadTimeout,
+		WriteTimeout: cfg.Server.WriteTimeout,
+	}
+
+	retryMax := cfg.Worker.RetryMax
+	if retryMax <= 0 {
+		retryMax = 3
+	}
+
+	bootReaper := queue.NewReaper(rdb, mainStream, mainGroup, "boot-recover", 0)
+	bootHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := worker.BootRecover(bootCtx, rdb, taskRepo, producer, bootReaper, mainStream, mainGroup, time.Now().Add(-24*time.Hour), bootHandler); err != nil {
+		logger.Error("boot recover", zap.Error(err))
+	}
+	bootCancel()
+
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := worker.NewPool(cfg.Worker.PoolSize, func() worker.Consumer {
+		return queue.NewConsumer(rdb, mainStream, mainGroup)
+	}, func(ctx context.Context, taskID string) error {
+		return processor.Process(ctx, task.TaskID(taskID))
+	})
+	go func() {
+		logger.Info("worker pool starting", zap.Int("size", cfg.Worker.PoolSize))
+		if err := pool.Start(poolCtx); err != nil {
+			logger.Error("worker pool exited", zap.Error(err))
+		}
+	}()
+
+	reaperCtx, reaperCancel := context.WithCancel(context.Background())
+	defer reaperCancel()
+	minIdle := cfg.Reaper.PELTimeout
+	if minIdle <= 0 {
+		minIdle = 15 * time.Minute
+	}
+	reaperInterval := cfg.Reaper.PELTimeout
+	if reaperInterval <= 0 {
+		reaperInterval = time.Minute
+	}
+	liveReaper := queue.NewReaper(rdb, mainStream, mainGroup, "reaper", minIdle)
+	liveHandler := worker.ReaperHandler(taskRepo, rdb, producer, mainStream, mainGroup, retryMax)
+	go func() {
+		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
+		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
+			logger.Error("reaper exited", zap.Error(err))
+		}
+	}()
+
+	cbCtx, cbCancel := context.WithCancel(context.Background())
+	defer cbCancel()
+	cbPoolSize := cfg.Callback.PoolSize
+	if cbPoolSize <= 0 {
+		cbPoolSize = 4
+	}
+	cbConsumer := queue.NewConsumer(rdb, callbackStream, callbackGroup)
+	if err := cbConsumer.EnsureGroup(cbCtx); err != nil {
+		logger.Error("ensure callback group", zap.Error(err))
+	}
+	cbHandler := func(ctx context.Context, id string) error {
+		return callbackSender.Send(ctx, id)
+	}
+	for i := 0; i < cbPoolSize; i++ {
+		name := fmt.Sprintf("callback-%d", i)
+		go func(consumerName string) {
+			logger.Info("callback worker starting", zap.String("name", consumerName))
+			if err := cbConsumer.Run(cbCtx, consumerName, cbHandler); err != nil {
+				logger.Error("callback worker exited", zap.String("name", consumerName), zap.Error(err))
+			}
+		}(name)
+	}
+
+	go func() {
+		logger.Info("http server starting", zap.String("addr", cfg.Server.Addr))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatal("http server failed", zap.Error(err))
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	logger.Info("shutting down")
+
+	cbCancel()
+	reaperCancel()
+	poolCancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error("server shutdown", zap.Error(err))
+	}
+}
+
+func stderr(s string) {
+	_, _ = os.Stderr.WriteString(s + "\n")
+}
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `go build ./...`
+Expected: exits 0.
+
+Run: `go test ./... -count=1`
+Expected: PASS (mysql tests SKIP cleanly when `IMAGE2_TEST_MYSQL_DSN` is unset).
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add cmd/server/main.go internal/config/config.go internal/config/config_test.go
+git commit -m "feat: wire callback worker + url guard for Phase 5"
+git tag -a phase-5-callbacks -m "Phase 5: callbacks + SSRF + integration"
+```
+
