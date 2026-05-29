@@ -21,6 +21,12 @@ type LocalFiles interface {
 	Open(path string) (io.ReadCloser, error)
 }
 
+// TaskOwnerFinder is the read-only task lookup the file handler uses to
+// authorize a download against the requesting API key.
+type TaskOwnerFinder interface {
+	GetByID(ctx context.Context, id task.TaskID) (*task.Task, error)
+}
+
 // CallbackGuard validates a user-supplied callback URL before we accept the
 // task. Implementations must reject SSRF-prone URLs (loopback, private,
 // link-local) and any non-http/https schemes.
@@ -34,6 +40,7 @@ type Deps struct {
 	APIKeys       APIKeyFinder
 	RateLimiter   *ratelimit.Limiter
 	TaskService   TaskService
+	TaskOwners    TaskOwnerFinder
 	Files         FileFinder
 	LocalFiles    LocalFiles
 	CallbackGuard CallbackGuard
@@ -52,8 +59,8 @@ func NewServer(d Deps) http.Handler {
 		v1.POST("/images/generations", GenerationHandler(d.TaskService, d.CallbackGuard))
 		v1.POST("/images/edits", EditHandler(d.TaskService, d.CallbackGuard))
 		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
-		if d.Files != nil && d.LocalFiles != nil {
-			v1.GET("/files/:file_id", FileHandler(d.Files, d.LocalFiles))
+		if d.Files != nil && d.LocalFiles != nil && d.TaskOwners != nil {
+			v1.GET("/files/:file_id", FileHandler(d.Files, d.TaskOwners, d.LocalFiles))
 		}
 	}
 

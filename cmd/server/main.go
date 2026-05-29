@@ -88,6 +88,7 @@ func main() {
 		APIKeys:       apiKeyRepo,
 		RateLimiter:   limiter,
 		TaskService:   svc,
+		TaskOwners:    taskRepo,
 		Files:         fileRepo,
 		LocalFiles:    store,
 		CallbackGuard: callbackGuard,
