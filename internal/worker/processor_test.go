@@ -287,3 +287,91 @@ func wrap4xx() error {
 func wrap5xx() error {
 	return &upstream.HTTPError{StatusCode: 502, Body: []byte("oops"), Wrapped: upstream.Err5xx}
 }
+
+type fakeCallbackEnq struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeCallbackEnq) Publish(_ context.Context, taskID string) (string, error) {
+	f.calls = append(f.calls, taskID)
+	return "1-0", f.err
+}
+
+func TestProcessor_EnqueuesCallback(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"prompt": "hi", "n": 1, "size": "1024x1024"})
+
+	t.Run("success path enqueues", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_ok", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 1 || enq.calls[0] != string(tk.ID) {
+			t.Fatalf("expected 1 enqueue with %s, got %v", tk.ID, enq.calls)
+		}
+	})
+
+	t.Run("failure path also enqueues", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_fail", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		up := &fakeUpstream{err: wrap4xx()}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, &fakeFileRepo{}, &fakeStore{}, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 1 || enq.calls[0] != string(tk.ID) {
+			t.Fatalf("expected 1 enqueue on failure, got %v", enq.calls)
+		}
+	})
+
+	t.Run("no callback url means no enqueue", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_none", Type: task.TypeGeneration, RequestPayload: body}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+		if len(enq.calls) != 0 {
+			t.Fatalf("expected no enqueue, got %v", enq.calls)
+		}
+	})
+
+	t.Run("publish error is swallowed", func(t *testing.T) {
+		tk := &task.Task{ID: "img_cb_pub_err", Type: task.TypeGeneration, RequestPayload: body, CallbackURL: "https://hook.example.com/cb"}
+		tr := &fakeTaskRepo{get: tk}
+		fr := &fakeFileRepo{}
+		st := &fakeStore{}
+		up := &fakeUpstream{resp: &upstream.GenerateResponse{Created: 1, Images: [][]byte{[]byte("X")}}}
+		clk := &fakeClock{now: time.Unix(1748428800, 0)}
+		enq := &fakeCallbackEnq{err: errors.New("redis down")}
+		p := newProcessor(t, tr, fr, st, up, clk)
+		p.CallbackEnq = enq
+
+		if err := p.Process(context.Background(), tk.ID); err != nil {
+			t.Fatalf("publish error must be swallowed, got %v", err)
+		}
+		if len(enq.calls) != 1 {
+			t.Fatalf("expected 1 enqueue attempt, got %v", enq.calls)
+		}
+	})
+}

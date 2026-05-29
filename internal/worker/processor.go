@@ -44,6 +44,12 @@ type realClock struct{}
 func (realClock) Now() time.Time        { return time.Now() }
 func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
 
+// CallbackEnqueuer is the subset of queue.Producer used to publish a callback
+// job on the dedicated callback stream. Implemented by *queue.Producer.
+type CallbackEnqueuer interface {
+	Publish(ctx context.Context, taskID string) (string, error)
+}
+
 type Processor struct {
 	Tasks         taskRepo
 	Files         fileRepo
@@ -53,6 +59,7 @@ type Processor struct {
 	FileURLPrefix string
 	MaxRetries    int
 	Backoffs      []time.Duration
+	CallbackEnq   CallbackEnqueuer
 }
 
 func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamClient, fileURLPrefix string) *Processor {
@@ -90,12 +97,24 @@ func (p *Processor) Process(ctx context.Context, id task.TaskID) error {
 	if err := p.Tasks.UpdateRunning(ctx, t.ID, p.Clock.Now()); err != nil {
 		return fmt.Errorf("mark running: %w", err)
 	}
+	var procErr error
 	switch t.Type {
 	case task.TypeEdit:
-		return p.processEdit(ctx, t)
+		procErr = p.processEdit(ctx, t)
 	default:
-		return p.processGeneration(ctx, t)
+		procErr = p.processGeneration(ctx, t)
 	}
+	// Terminal state reached when procErr == nil. Phase 5 callbacks: enqueue
+	// here so the dedicated callback worker can pick it up. Publish failures
+	// are logged-and-ignored — durability is owned by MySQL terminal state,
+	// the callback queue is reapable independently.
+	if procErr == nil && t.CallbackURL != "" && p.CallbackEnq != nil {
+		if _, err := p.CallbackEnq.Publish(ctx, string(t.ID)); err != nil {
+			// best-effort; intentionally swallowed
+			_ = err
+		}
+	}
+	return procErr
 }
 
 func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
