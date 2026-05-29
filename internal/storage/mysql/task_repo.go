@@ -7,16 +7,33 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/baixuejie/image-2/internal/secret"
 	"github.com/baixuejie/image-2/internal/task"
 )
 
 var ErrTaskNotFound = fmt.Errorf("mysql: %w", task.ErrNotFound)
 
+// TaskRepo persists image_tasks rows. callback_secret is the only column
+// where plaintext leaks into a backup or replica would matter, so a Sealer
+// is plumbed through Insert/GetByID. nil sealer means store/read verbatim
+// (dev/test fallback) — production wiring must inject a real Sealer.
 type TaskRepo struct {
-	db *sql.DB
+	db     *sql.DB
+	sealer secret.Sealer
 }
 
-func NewTaskRepo(db *sql.DB) *TaskRepo { return &TaskRepo{db: db} }
+func NewTaskRepo(db *sql.DB) *TaskRepo {
+	return &TaskRepo{db: db, sealer: secret.NoopSealer{}}
+}
+
+// WithSealer returns a copy of r that uses sealer to encrypt/decrypt
+// callback_secret. The returned repo shares the same *sql.DB.
+func (r *TaskRepo) WithSealer(sealer secret.Sealer) *TaskRepo {
+	if sealer == nil {
+		sealer = secret.NoopSealer{}
+	}
+	return &TaskRepo{db: r.db, sealer: sealer}
+}
 
 const insertTaskSQL = `
 INSERT INTO image_tasks
@@ -29,7 +46,11 @@ func (r *TaskRepo) Insert(ctx context.Context, t *task.Task) error {
 		cu = sql.NullString{String: t.CallbackURL, Valid: true}
 	}
 	if t.CallbackSecret != "" {
-		cs = sql.NullString{String: t.CallbackSecret, Valid: true}
+		sealed, err := r.sealer.Seal([]byte(t.CallbackSecret))
+		if err != nil {
+			return fmt.Errorf("seal callback secret: %w", err)
+		}
+		cs = sql.NullString{String: sealed, Valid: true}
 	}
 	_, err := r.db.ExecContext(ctx, insertTaskSQL,
 		string(t.ID), t.APIKeyID, string(t.Status), string(t.Type),
@@ -51,10 +72,11 @@ func (r *TaskRepo) GetByID(ctx context.Context, id task.TaskID) (*task.Task, err
 		idStr, status, typeStr string
 		result, errPayload     sql.RawBytes
 		startedAt, finishedAt  sql.NullTime
+		callbackSecret         string
 	)
 	err := r.db.QueryRowContext(ctx, selectTaskSQL, string(id)).Scan(
 		&idStr, &t.APIKeyID, &status, &typeStr, &t.RequestPayload,
-		&t.CallbackURL, &t.CallbackSecret, &result, &errPayload,
+		&t.CallbackURL, &callbackSecret, &result, &errPayload,
 		&t.CreatedAt, &startedAt, &finishedAt, &t.RetryCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -62,6 +84,13 @@ func (r *TaskRepo) GetByID(ctx context.Context, id task.TaskID) (*task.Task, err
 	}
 	if err != nil {
 		return nil, err
+	}
+	if callbackSecret != "" {
+		plaintext, err := r.sealer.Open(callbackSecret)
+		if err != nil {
+			return nil, fmt.Errorf("open callback secret: %w", err)
+		}
+		t.CallbackSecret = string(plaintext)
 	}
 	t.ID = task.TaskID(idStr)
 	t.Status = task.Status(status)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/baixuejie/image-2/internal/metrics"
 	"github.com/baixuejie/image-2/internal/queue"
 	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/secret"
 	"github.com/baixuejie/image-2/internal/storage/localfile"
 	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
 	"github.com/baixuejie/image-2/internal/storage/redisx"
@@ -65,6 +67,20 @@ func main() {
 
 	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
 	taskRepo := mysqlrepo.NewTaskRepo(db)
+	if cfg.Secret.Key != "" {
+		raw, err := base64.StdEncoding.DecodeString(cfg.Secret.Key)
+		if err != nil {
+			logger.Fatal("decode IMAGE2_SECRET_KEY (base64)", zap.Error(err))
+		}
+		sealer, err := secret.NewAESGCM(raw)
+		if err != nil {
+			logger.Fatal("init aes-gcm sealer", zap.Error(err))
+		}
+		taskRepo = taskRepo.WithSealer(sealer)
+		logger.Info("callback_secret encryption enabled", zap.Int("key_bytes", len(raw)))
+	} else {
+		logger.Warn("callback_secret stored in plaintext: set IMAGE2_SECRET_KEY (base64-encoded 16/24/32 bytes) for production")
+	}
 	fileRepo := mysqlrepo.NewFileRepo(db)
 	limiter := ratelimit.New(rdb)
 	producer := queue.NewProducer(rdb, mainStream)

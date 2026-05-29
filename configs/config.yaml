@@ -31,5 +31,11 @@ reaper:
   pending_timeout: 60s
   pel_timeout: 15m
 
+# Optional. Base64-encoded AES key (16/24/32 raw bytes) used to encrypt
+# callback_secret at rest. Empty = plaintext (dev only). Override with
+# env var IMAGE2_SECRET_KEY in production.
+secret:
+  key: ""
+
 log:
   level: "info"

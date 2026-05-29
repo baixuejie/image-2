@@ -17,6 +17,7 @@ type Config struct {
 	Upstream UpstreamConfig `mapstructure:"upstream"`
 	Reaper   ReaperConfig   `mapstructure:"reaper"`
 	Callback CallbackConfig `mapstructure:"callback"`
+	Secret   SecretConfig   `mapstructure:"secret"`
 	Log      LogConfig      `mapstructure:"log"`
 }
 
@@ -67,6 +68,14 @@ type ReaperConfig struct {
 // user-supplied URLs.
 type CallbackConfig struct {
 	PoolSize int `mapstructure:"pool_size"`
+}
+
+// SecretConfig holds at-rest encryption keys. Key is the AES key for
+// callback_secret column encryption: base64-encoded 16/24/32 raw bytes,
+// or empty to fall back to plaintext storage in dev/test. The wiring
+// layer is responsible for warning when running without a key.
+type SecretConfig struct {
+	Key string `mapstructure:"key"`
 }
 
 type LogConfig struct {
