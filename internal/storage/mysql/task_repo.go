@@ -91,6 +91,11 @@ const (
 	updateFailedSQL = `UPDATE image_tasks
 		SET status = 'failed', error_payload = ?, finished_at = ?
 		WHERE task_id = ?`
+	incrementRetrySQL   = `UPDATE image_tasks SET retry_count = retry_count + 1 WHERE task_id = ?`
+	selectRetrySQL      = `SELECT retry_count FROM image_tasks WHERE task_id = ?`
+	listPendingSinceSQL = `SELECT task_id FROM image_tasks
+		WHERE status IN ('pending','running') AND created_at > ?
+		ORDER BY created_at ASC`
 )
 
 func (r *TaskRepo) UpdateRunning(ctx context.Context, id task.TaskID, startedAt time.Time) error {
@@ -127,4 +132,37 @@ func (r *TaskRepo) UpdateFailed(ctx context.Context, id task.TaskID, errorJSON [
 		return ErrTaskNotFound
 	}
 	return nil
+}
+
+func (r *TaskRepo) IncrementRetry(ctx context.Context, id task.TaskID) (int, error) {
+	res, err := r.db.ExecContext(ctx, incrementRetrySQL, string(id))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrTaskNotFound
+	}
+	var newCount int
+	if err := r.db.QueryRowContext(ctx, selectRetrySQL, string(id)).Scan(&newCount); err != nil {
+		return 0, err
+	}
+	return newCount, nil
+}
+
+func (r *TaskRepo) ListPendingOrRunningSince(ctx context.Context, since time.Time) ([]task.TaskID, error) {
+	rows, err := r.db.QueryContext(ctx, listPendingSinceSQL, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []task.TaskID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, task.TaskID(id))
+	}
+	return ids, rows.Err()
 }
