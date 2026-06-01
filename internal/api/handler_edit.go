@@ -173,9 +173,7 @@ func EditHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
 		}
 		raw, _ := json.Marshal(payload)
 
-		k, _ := APIKeyFromContext(c)
 		t, err := svc.CreateTask(c.Request.Context(), task.CreateRequest{
-			APIKeyID:       k.ID,
 			Type:           task.TypeEdit,
 			RequestPayload: raw,
 			CallbackURL:    callbackURL,

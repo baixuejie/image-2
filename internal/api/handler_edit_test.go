@@ -89,8 +89,8 @@ func TestEditHandler_OK(t *testing.T) {
 	if svc.gotReq.Type != task.TypeEdit {
 		t.Errorf("type wrong: %v", svc.gotReq.Type)
 	}
-	if svc.gotReq.APIKeyID != 11 {
-		t.Errorf("api key id not propagated: %+v", svc.gotReq)
+	if svc.gotReq.APIKeyID != 0 {
+		t.Errorf("api key id should not be required at request edge: %+v", svc.gotReq)
 	}
 	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
 		t.Errorf("callback not propagated: %+v", svc.gotReq)

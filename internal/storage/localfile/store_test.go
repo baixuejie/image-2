@@ -70,3 +70,37 @@ func TestStore_OpenRejectsAbsoluteOutside(t *testing.T) {
 		t.Fatalf("err = %v want ErrInvalidPath", err)
 	}
 }
+
+func TestStore_Remove(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	path := filepath.Join(dir, "img.png")
+	if err := os.WriteFile(path, []byte("PNGDATA"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if err := s.Remove(path); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat err = %v, want not exist", err)
+	}
+}
+
+func TestStore_RemoveRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	outside := filepath.Join(filepath.Dir(dir), "outside.txt")
+	if err := os.WriteFile(outside, []byte("nope"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	defer os.Remove(outside)
+
+	traversal := filepath.Join(dir, "..", "outside.txt")
+	if err := s.Remove(traversal); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("err = %v want ErrInvalidPath", err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file must remain: %v", err)
+	}
+}

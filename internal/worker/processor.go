@@ -34,6 +34,18 @@ type upstreamClient interface {
 	Edit(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error)
 }
 
+type upstreamKeyedClient interface {
+	WithAPIKey(apiKey string) upstreamClient
+}
+
+type upstreamKeyFinder interface {
+	GetByID(ctx context.Context, id int64) (mysqlrepo.APIKey, error)
+}
+
+type upstreamLimiter interface {
+	Do(ctx context.Context, fn func(context.Context) error) error
+}
+
 type Clock interface {
 	Now() time.Time
 	Sleep(d time.Duration)
@@ -55,11 +67,13 @@ type Processor struct {
 	Files         fileRepo
 	Store         localStore
 	Upstream      upstreamClient
+	UpstreamKeys  upstreamKeyFinder
 	Clock         Clock
 	FileURLPrefix string
 	MaxRetries    int
 	Backoffs      []time.Duration
 	CallbackEnq   CallbackEnqueuer
+	UpstreamLimit upstreamLimiter
 }
 
 func NewProcessor(tasks taskRepo, files fileRepo, store localStore, up upstreamClient, fileURLPrefix string) *Processor {
@@ -140,7 +154,7 @@ func (p *Processor) processGeneration(ctx context.Context, t *task.Task) error {
 	}
 	_ = json.Unmarshal(t.RequestPayload, &rf)
 
-	resp, err := p.callWithRetry(ctx, req)
+	resp, err := p.callWithRetry(ctx, t.APIKeyID, req)
 	if err != nil {
 		body := buildErrorPayload(err)
 		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
@@ -200,7 +214,7 @@ func (p *Processor) processEdit(ctx context.Context, t *task.Task) error {
 		Quality: ep.Quality, Background: ep.Background, OutputFormat: ep.OutputFormat,
 		Images: images, ImageMimes: ep.ImageMimes, Mask: mask, MaskMime: ep.MaskMime,
 	}
-	resp, err := p.callEditWithRetry(ctx, req)
+	resp, err := p.callEditWithRetry(ctx, t.APIKeyID, req)
 	if err != nil {
 		body := buildErrorPayload(err)
 		_ = p.Tasks.UpdateFailed(ctx, t.ID, body, p.Clock.Now())
@@ -263,10 +277,19 @@ func (p *Processor) persistResult(ctx context.Context, taskID task.TaskID, outpu
 	return p.Tasks.UpdateSuccess(ctx, taskID, resultJSON, p.Clock.Now())
 }
 
-func (p *Processor) callWithRetry(ctx context.Context, req upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
+func (p *Processor) callWithRetry(ctx context.Context, upstreamKeyID int64, req upstream.GenerateRequest) (*upstream.GenerateResponse, error) {
 	var lastErr error
 	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
-		resp, err := p.Upstream.Generate(ctx, req)
+		var resp *upstream.GenerateResponse
+		err := p.withUpstreamLimit(ctx, func(ctx context.Context) error {
+			var callErr error
+			client, err := p.upstreamForTask(ctx, upstreamKeyID)
+			if err != nil {
+				return err
+			}
+			resp, callErr = client.Generate(ctx, req)
+			return callErr
+		})
 		if err == nil {
 			return resp, nil
 		}
@@ -286,10 +309,19 @@ func (p *Processor) callWithRetry(ctx context.Context, req upstream.GenerateRequ
 	return nil, lastErr
 }
 
-func (p *Processor) callEditWithRetry(ctx context.Context, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
+func (p *Processor) callEditWithRetry(ctx context.Context, upstreamKeyID int64, req upstream.EditRequest) (*upstream.GenerateResponse, error) {
 	var lastErr error
 	for attempt := 0; attempt <= p.MaxRetries; attempt++ {
-		resp, err := p.Upstream.Edit(ctx, req)
+		var resp *upstream.GenerateResponse
+		err := p.withUpstreamLimit(ctx, func(ctx context.Context) error {
+			var callErr error
+			client, err := p.upstreamForTask(ctx, upstreamKeyID)
+			if err != nil {
+				return err
+			}
+			resp, callErr = client.Edit(ctx, req)
+			return callErr
+		})
 		if err == nil {
 			return resp, nil
 		}
@@ -307,6 +339,31 @@ func (p *Processor) callEditWithRetry(ctx context.Context, req upstream.EditRequ
 		p.Clock.Sleep(wait)
 	}
 	return nil, lastErr
+}
+
+func (p *Processor) withUpstreamLimit(ctx context.Context, fn func(context.Context) error) error {
+	if p.UpstreamLimit == nil {
+		return fn(ctx)
+	}
+	return p.UpstreamLimit.Do(ctx, fn)
+}
+
+func (p *Processor) upstreamForTask(ctx context.Context, upstreamKeyID int64) (upstreamClient, error) {
+	if p.UpstreamKeys == nil || upstreamKeyID == 0 {
+		return p.Upstream, nil
+	}
+	key, err := p.UpstreamKeys.GetByID(ctx, upstreamKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if !key.Enabled || key.UpstreamKey == "" {
+		return nil, fmt.Errorf("upstream api key unavailable")
+	}
+	keyed, ok := p.Upstream.(upstreamKeyedClient)
+	if !ok {
+		return p.Upstream, nil
+	}
+	return keyed.WithAPIKey(key.UpstreamKey), nil
 }
 
 func buildErrorPayload(err error) []byte {

@@ -69,3 +69,22 @@ func (s *Store) Open(path string) (io.ReadCloser, error) {
 	}
 	return f, nil
 }
+
+func (s *Store) Remove(path string) error {
+	cleaned := filepath.Clean(path)
+	base := filepath.Clean(s.baseDir)
+	rel, err := filepath.Rel(base, cleaned)
+	if err != nil {
+		return ErrInvalidPath
+	}
+	if rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, ".."+string(os.PathSeparator)) {
+		return ErrInvalidPath
+	}
+	if filepath.IsAbs(rel) {
+		return ErrInvalidPath
+	}
+	if err := os.Remove(cleaned); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

@@ -68,11 +68,9 @@ func GenerationHandler(svc TaskService, guard CallbackGuard) gin.HandlerFunc {
 				return
 			}
 		}
-		k, _ := APIKeyFromContext(c)
 		raw, _ := json.Marshal(body)
 
 		t, err := svc.CreateTask(c.Request.Context(), task.CreateRequest{
-			APIKeyID:       k.ID,
 			Type:           task.TypeGeneration,
 			RequestPayload: raw,
 			CallbackURL:    callbackURL,

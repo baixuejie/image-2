@@ -45,6 +45,18 @@ func (f *fakeProducer) Publish(_ context.Context, id string) (string, error) {
 	return "1-0", nil
 }
 
+type fakeUpstreamKeySelector struct {
+	key UpstreamKey
+	err error
+}
+
+func (f fakeUpstreamKeySelector) FirstEnabled(context.Context) (UpstreamKey, error) {
+	if f.err != nil {
+		return UpstreamKey{}, f.err
+	}
+	return f.key, nil
+}
+
 func TestService_CreateTask(t *testing.T) {
 	repo := &fakeTaskRepo{}
 	prod := &fakeProducer{}
@@ -73,6 +85,37 @@ func TestService_CreateTask(t *testing.T) {
 	}
 	if got.CreatedAt.IsZero() {
 		t.Error("created_at zero")
+	}
+}
+
+func TestService_CreateTask_UsesFirstEnabledUpstreamKeyWhenRequestHasNoKeyID(t *testing.T) {
+	repo := &fakeTaskRepo{}
+	prod := &fakeProducer{}
+	svc := NewService(repo, prod).WithUpstreamKeys(fakeUpstreamKeySelector{key: UpstreamKey{ID: 7, Key: "sk-upstream"}})
+
+	got, err := svc.CreateTask(context.Background(), CreateRequest{Type: TypeGeneration, RequestPayload: []byte("{}")})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if got.APIKeyID != 7 {
+		t.Fatalf("APIKeyID = %d, want selected upstream key id 7", got.APIKeyID)
+	}
+}
+
+func TestService_CreateTask_ReturnsErrorWhenNoUpstreamKeyAvailable(t *testing.T) {
+	repo := &fakeTaskRepo{}
+	prod := &fakeProducer{}
+	svc := NewService(repo, prod).WithUpstreamKeys(fakeUpstreamKeySelector{err: errors.New("no upstream key")})
+
+	_, err := svc.CreateTask(context.Background(), CreateRequest{Type: TypeGeneration, RequestPayload: []byte("{}")})
+	if err == nil {
+		t.Fatal("expected upstream key selection error")
+	}
+	if len(repo.stored) != 0 {
+		t.Fatalf("task should not be stored without upstream key: %+v", repo.stored)
+	}
+	if len(prod.published) != 0 {
+		t.Fatalf("task should not be published without upstream key: %+v", prod.published)
 	}
 }
 

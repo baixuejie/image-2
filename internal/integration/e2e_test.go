@@ -25,7 +25,6 @@ import (
 	"github.com/baixuejie/image-2/internal/api"
 	"github.com/baixuejie/image-2/internal/callback"
 	"github.com/baixuejie/image-2/internal/queue"
-	"github.com/baixuejie/image-2/internal/ratelimit"
 	"github.com/baixuejie/image-2/internal/secret"
 	"github.com/baixuejie/image-2/internal/storage/cachedtask"
 	"github.com/baixuejie/image-2/internal/storage/localfile"
@@ -47,9 +46,9 @@ type permissiveGuard struct{}
 func (permissiveGuard) Validate(string) error { return nil }
 
 type captureCallback struct {
-	mu      sync.Mutex
-	calls   int
-	lastSig string
+	mu       sync.Mutex
+	calls    int
+	lastSig  string
 	lastBody []byte
 }
 
@@ -257,7 +256,6 @@ func startServer(t *testing.T, db *sql.DB, rdb *redis.Client, upstreamURL string
 	}
 	taskRepo = taskRepo.WithSealer(sealer)
 	fileRepo := mysqlrepo.NewFileRepo(db)
-	limiter := ratelimit.New(rdb)
 
 	const mainStream = "image:queue"
 	const mainGroup = "workers"
@@ -281,8 +279,6 @@ func startServer(t *testing.T, db *sql.DB, rdb *redis.Client, upstreamURL string
 	callbackSender.Retry = callbackRetry
 
 	handler := api.NewServer(api.Deps{
-		APIKeys:       apiKeyRepo,
-		RateLimiter:   limiter,
 		TaskService:   svc,
 		TaskOwners:    cachedTasks,
 		Files:         fileRepo,

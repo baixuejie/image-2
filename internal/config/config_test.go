@@ -30,9 +30,9 @@ storage:
   local:
     base_dir: "/tmp/x"
     file_url_prefix: "http://h/v1/files"
+    retention_days: 5
 upstream:
   base_url: "http://up"
-  api_key: ""
 reaper:
   pending_timeout: 30s
   pel_timeout: 5m
@@ -60,6 +60,9 @@ log:
 	}
 	if cfg.Storage.Local.BaseDir != "/tmp/x" {
 		t.Errorf("Storage.Local.BaseDir = %q", cfg.Storage.Local.BaseDir)
+	}
+	if cfg.Storage.Local.RetentionDays != 5 {
+		t.Errorf("Storage.Local.RetentionDays = %d", cfg.Storage.Local.RetentionDays)
 	}
 	if cfg.Callback.PoolSize != 6 {
 		t.Errorf("Callback.PoolSize = %d, want 6", cfg.Callback.PoolSize)
@@ -91,7 +94,7 @@ storage:
     file_url_prefix: "http://h"
 upstream:
   base_url: "http://up"
-  api_key: ""
+  concurrency_limit: 16
 reaper:
   pending_timeout: 1s
   pel_timeout: 1m
@@ -103,13 +106,13 @@ log:
 	if err := os.WriteFile(path, body, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("IMAGE2_UPSTREAM_API_KEY", "secret-from-env")
+	t.Setenv("IMAGE2_UPSTREAM_CONCURRENCY_LIMIT", "24")
 
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Upstream.APIKey != "secret-from-env" {
-		t.Errorf("Upstream.APIKey = %q, want override from env", cfg.Upstream.APIKey)
+	if cfg.Upstream.ConcurrencyLimit != 24 {
+		t.Errorf("Upstream.ConcurrencyLimit = %d, want override from env", cfg.Upstream.ConcurrencyLimit)
 	}
 }

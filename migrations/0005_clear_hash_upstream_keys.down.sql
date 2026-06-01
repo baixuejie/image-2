@@ -1,0 +1,1 @@
+-- no-op: the original upstream API key plaintext cannot be recovered from key_hash.

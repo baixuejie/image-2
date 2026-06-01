@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -45,6 +46,55 @@ func TestAPIKeyRepo_FindByHash(t *testing.T) {
 
 	if _, err := repo.FindByHash(context.Background(), "missing"); err != ErrAPIKeyNotFound {
 		t.Errorf("err = %v want ErrAPIKeyNotFound", err)
+	}
+}
+
+func TestAPIKeyRepo_FirstEnabledRequiresStoredUpstreamKey(t *testing.T) {
+	dsn := os.Getenv("IMAGE2_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("IMAGE2_TEST_MYSQL_DSN not set")
+	}
+	if err := MigrateUp(dsn, "../../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	db, err := Open(dsn, 5, 2)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	prefix := "first-enabled-" + time.Now().Format("150405.000000")
+	missingHash := prefix + "-missing"
+	withHash := prefix + "-with"
+	if _, err := db.Exec(
+		`INSERT INTO api_keys (key_hash, name, rate_limit_rpm, rate_limit_rps, enabled, created_at)
+		 VALUES (?, 'missing-upstream', 60, 5, 1, NOW())`, missingHash); err != nil {
+		t.Fatalf("seed missing upstream: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM api_keys WHERE key_hash IN (?, ?)`, missingHash, withHash) })
+
+	repo := NewAPIKeyRepo(db, 0)
+	if _, err := repo.FirstEnabled(context.Background()); !errors.Is(err, ErrAPIKeyNotFound) {
+		t.Fatalf("FirstEnabled with only missing upstream key err = %v, want ErrAPIKeyNotFound", err)
+	}
+
+	created, err := repo.CreateAPIKey(context.Background(), CreateAPIKeyParams{
+		KeyHash:      withHash,
+		UpstreamKey:  "sk-real-upstream",
+		Name:         "with-upstream",
+		RateLimitRPM: 60,
+		RateLimitRPS: 5,
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatalf("create with upstream: %v", err)
+	}
+	got, err := repo.FirstEnabled(context.Background())
+	if err != nil {
+		t.Fatalf("FirstEnabled: %v", err)
+	}
+	if got.ID != created.ID || got.Key != "sk-real-upstream" {
+		t.Fatalf("FirstEnabled = %+v, want id=%d key=sk-real-upstream", got, created.ID)
 	}
 }
 

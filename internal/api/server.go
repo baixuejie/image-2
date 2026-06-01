@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/baixuejie/image-2/internal/metrics"
-	"github.com/baixuejie/image-2/internal/ratelimit"
 	mysqlrepo "github.com/baixuejie/image-2/internal/storage/mysql"
 	"github.com/baixuejie/image-2/internal/task"
 	"github.com/gin-gonic/gin"
@@ -37,13 +36,12 @@ type CallbackGuard interface {
 type Deps struct {
 	Registry      *prometheus.Registry
 	Metrics       *metrics.Metrics
-	APIKeys       APIKeyFinder
-	RateLimiter   *ratelimit.Limiter
 	TaskService   TaskService
 	TaskOwners    TaskOwnerFinder
 	Files         FileFinder
 	LocalFiles    LocalFiles
 	CallbackGuard CallbackGuard
+	FileRetention fileRetentionDaysProvider
 }
 
 func NewServer(d Deps) http.Handler {
@@ -54,13 +52,13 @@ func NewServer(d Deps) http.Handler {
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 	r.GET("/metrics", gin.WrapH(metrics.Handler(d.Registry)))
 
-	if d.APIKeys != nil && d.RateLimiter != nil && d.TaskService != nil {
-		v1 := r.Group("/v1", AuthMiddleware(d.APIKeys), RateLimitMiddleware(d.RateLimiter))
+	if d.TaskService != nil {
+		v1 := r.Group("/v1")
 		v1.POST("/images/generations", GenerationHandler(d.TaskService, d.CallbackGuard))
 		v1.POST("/images/edits", EditHandler(d.TaskService, d.CallbackGuard))
 		v1.GET("/tasks/:task_id", TaskHandler(d.TaskService))
 		if d.Files != nil && d.LocalFiles != nil && d.TaskOwners != nil {
-			v1.GET("/files/:file_id", FileHandler(d.Files, d.TaskOwners, d.LocalFiles))
+			v1.GET("/files/:file_id", FileHandlerWithRetentionDays(d.Files, d.TaskOwners, d.LocalFiles, d.FileRetention))
 		}
 	}
 

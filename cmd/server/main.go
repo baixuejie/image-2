@@ -13,13 +13,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/baixuejie/image-2/internal/admin"
 	"github.com/baixuejie/image-2/internal/api"
 	"github.com/baixuejie/image-2/internal/callback"
 	"github.com/baixuejie/image-2/internal/config"
 	applog "github.com/baixuejie/image-2/internal/log"
 	"github.com/baixuejie/image-2/internal/metrics"
 	"github.com/baixuejie/image-2/internal/queue"
-	"github.com/baixuejie/image-2/internal/ratelimit"
+	"github.com/baixuejie/image-2/internal/retention"
+	runtimecfg "github.com/baixuejie/image-2/internal/runtime"
 	"github.com/baixuejie/image-2/internal/secret"
 	"github.com/baixuejie/image-2/internal/storage/cachedtask"
 	"github.com/baixuejie/image-2/internal/storage/localfile"
@@ -48,7 +50,8 @@ func main() {
 		stderr("load config: " + err.Error())
 		os.Exit(1)
 	}
-	logger, err := applog.New(cfg.Log.Level)
+	logBuffer := admin.NewLogBuffer(1000)
+	logger, err := applog.NewWithWriter(cfg.Log.Level, logBuffer)
 	if err != nil {
 		stderr("init logger: " + err.Error())
 		os.Exit(1)
@@ -68,6 +71,12 @@ func main() {
 	defer rdb.Close()
 
 	apiKeyRepo := mysqlrepo.NewAPIKeyRepo(db, time.Minute)
+	settingsRepo := mysqlrepo.NewSettingsRepo(db)
+	settingsManager := runtimecfg.NewSettingsManager(runtimecfg.Defaults{
+		UpstreamBaseURL:          cfg.Upstream.BaseURL,
+		UpstreamConcurrencyLimit: cfg.Upstream.ConcurrencyLimit,
+		ImageRetentionDays:       cfg.Storage.Local.RetentionDays,
+	}, settingsRepo)
 	taskRepo := mysqlrepo.NewTaskRepo(db)
 	if cfg.Secret.Key != "" {
 		raw, err := base64.StdEncoding.DecodeString(cfg.Secret.Key)
@@ -84,15 +93,16 @@ func main() {
 		logger.Warn("callback_secret stored in plaintext: set IMAGE2_SECRET_KEY (base64-encoded 16/24/32 bytes) for production")
 	}
 	fileRepo := mysqlrepo.NewFileRepo(db)
-	limiter := ratelimit.New(rdb)
 	producer := queue.NewProducer(rdb, mainStream)
 	// Cached layer wraps taskRepo for everything except the callback sender,
 	// which needs the live CallbackSecret (intentionally not cached).
 	cachedTasks := cachedtask.New(taskRepo, rdb, cachedtask.DefaultTTL)
-	svc := task.NewService(cachedTasks, producer)
+	svc := task.NewService(cachedTasks, producer).WithUpstreamKeys(apiKeyRepo)
 	store := localfile.New(cfg.Storage.Local.BaseDir)
-	upClient := upstream.New(cfg.Upstream.BaseURL, cfg.Upstream.APIKey, cfg.Worker.UpstreamTimeout)
+	upClient := upstream.NewManagedClient(settingsManager, cfg.Worker.UpstreamTimeout)
 	processor := worker.NewProcessor(cachedTasks, fileRepo, store, upClient, cfg.Storage.Local.FileURLPrefix)
+	processor.UpstreamKeys = apiKeyRepo
+	processor.UpstreamLimit = upstream.NewDynamicLimiter(settingsManager)
 
 	callbackProducer := queue.NewProducer(rdb, callbackStream)
 	processor.CallbackEnq = callbackProducer
@@ -105,21 +115,31 @@ func main() {
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg)
 
-	handler := api.NewServer(api.Deps{
+	apiHandler := api.NewServer(api.Deps{
 		Registry:      reg,
 		Metrics:       m,
-		APIKeys:       apiKeyRepo,
-		RateLimiter:   limiter,
 		TaskService:   svc,
 		TaskOwners:    cachedTasks,
 		Files:         fileRepo,
 		LocalFiles:    store,
 		CallbackGuard: callbackGuard,
+		FileRetention: settingsManager,
 	})
+	adminHandler := admin.New(admin.Config{
+		Username:      cfg.Admin.Username,
+		Password:      cfg.Admin.Password,
+		SessionSecret: cfg.Admin.SessionSecret,
+		StaticDir:     cfg.Admin.StaticDir,
+	}, apiKeyRepo, logBuffer, runtimecfg.NewAdminSettingsAdapter(settingsManager))
+	mux := http.NewServeMux()
+	mux.Handle("/admin", adminHandler)
+	mux.Handle("/admin/", adminHandler)
+	mux.Handle("/admin/api/", adminHandler)
+	mux.Handle("/", apiHandler)
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Addr,
-		Handler:      handler,
+		Handler:      mux,
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
 	}
@@ -167,6 +187,21 @@ func main() {
 		logger.Info("reaper starting", zap.Duration("interval", reaperInterval), zap.Duration("min_idle", minIdle))
 		if err := liveReaper.Run(reaperCtx, reaperInterval, liveHandler); err != nil {
 			logger.Error("reaper exited", zap.Error(err))
+		}
+	}()
+
+	retentionCtx, retentionCancel := context.WithCancel(context.Background())
+	defer retentionCancel()
+	retentionCleaner := &retention.Cleaner{
+		Settings: settingsManager,
+		Files:    fileRepo,
+		Store:    store,
+		Logger:   logger,
+	}
+	go func() {
+		logger.Info("image retention cleaner starting", zap.Duration("interval", time.Hour))
+		if err := retentionCleaner.Run(retentionCtx, time.Hour); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("image retention cleaner exited", zap.Error(err))
 		}
 	}()
 
@@ -221,6 +256,7 @@ func main() {
 	logger.Info("shutting down")
 
 	cbCancel()
+	retentionCancel()
 	reaperCancel()
 	poolCancel()
 

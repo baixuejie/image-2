@@ -1,0 +1,48 @@
+server:
+  addr: ":8080"
+  read_timeout: 30s
+  write_timeout: 30s
+
+mysql:
+  dsn: "image2:image2pass@tcp(mysql:3306)/image2?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true"
+  max_open_conns: 50
+  max_idle_conns: 10
+
+redis:
+  addr: "redis:6379"
+  db: 0
+  password: ""
+
+worker:
+  pool_size: 32
+  upstream_timeout: 10m
+  retry_max: 2
+
+storage:
+  local:
+    base_dir: "/app/data/images"
+    file_url_prefix: "http://127.0.0.1:8080/v1/files"
+    retention_days: 3
+
+upstream:
+  base_url: "http://host.docker.internal:9000"
+  concurrency_limit: 32
+
+reaper:
+  pending_timeout: 60s
+  pel_timeout: 15m
+
+callback:
+  pool_size: 4
+
+secret:
+  key: ""
+
+admin:
+  username: "admin"
+  password: "admin123"
+  session_secret: ""
+  static_dir: "/app/web/admin/dist"
+
+log:
+  level: "info"

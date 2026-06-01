@@ -18,6 +18,7 @@ type Config struct {
 	Reaper   ReaperConfig   `mapstructure:"reaper"`
 	Callback CallbackConfig `mapstructure:"callback"`
 	Secret   SecretConfig   `mapstructure:"secret"`
+	Admin    AdminConfig    `mapstructure:"admin"`
 	Log      LogConfig      `mapstructure:"log"`
 }
 
@@ -52,11 +53,12 @@ type StorageConfig struct {
 type LocalStorageConfig struct {
 	BaseDir       string `mapstructure:"base_dir"`
 	FileURLPrefix string `mapstructure:"file_url_prefix"`
+	RetentionDays int    `mapstructure:"retention_days"`
 }
 
 type UpstreamConfig struct {
-	BaseURL string `mapstructure:"base_url"`
-	APIKey  string `mapstructure:"api_key"`
+	BaseURL          string `mapstructure:"base_url"`
+	ConcurrencyLimit int    `mapstructure:"concurrency_limit"`
 }
 
 type ReaperConfig struct {
@@ -76,6 +78,13 @@ type CallbackConfig struct {
 // layer is responsible for warning when running without a key.
 type SecretConfig struct {
 	Key string `mapstructure:"key"`
+}
+
+type AdminConfig struct {
+	Username      string `mapstructure:"username"`
+	Password      string `mapstructure:"password"`
+	SessionSecret string `mapstructure:"session_secret"`
+	StaticDir     string `mapstructure:"static_dir"`
 }
 
 type LogConfig struct {

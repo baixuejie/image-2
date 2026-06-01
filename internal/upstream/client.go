@@ -55,6 +55,12 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 	}
 }
 
+func (c *Client) WithAPIKey(apiKey string) *Client {
+	cp := *c
+	cp.apiKey = apiKey
+	return &cp
+}
+
 type GenerateRequest struct {
 	Model        string `json:"model"`
 	Prompt       string `json:"prompt"`

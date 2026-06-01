@@ -22,10 +22,11 @@ storage:
   local:
     base_dir: "./data/images"
     file_url_prefix: "http://127.0.0.1:8080/v1/files"
+    retention_days: 3
 
 upstream:
   base_url: "http://127.0.0.1:9000"
-  api_key: ""
+  concurrency_limit: 32
 
 reaper:
   pending_timeout: 60s
@@ -36,6 +37,12 @@ reaper:
 # env var IMAGE2_SECRET_KEY in production.
 secret:
   key: ""
+
+admin:
+  username: "admin"
+  password: "admin123"
+  session_secret: ""
+  static_dir: "./web/admin/dist"
 
 log:
   level: "info"

@@ -10,6 +10,15 @@ type Repo interface {
 	GetByID(ctx context.Context, id TaskID) (*Task, error)
 }
 
+type UpstreamKeySelector interface {
+	FirstEnabled(ctx context.Context) (UpstreamKey, error)
+}
+
+type UpstreamKey struct {
+	ID  int64
+	Key string
+}
+
 type Producer interface {
 	Publish(ctx context.Context, taskID string) (string, error)
 }
@@ -23,20 +32,34 @@ type CreateRequest struct {
 }
 
 type Service struct {
-	repo Repo
-	prod Producer
-	now  func() time.Time
-	idFn func() TaskID
+	repo     Repo
+	prod     Producer
+	keyStore UpstreamKeySelector
+	now      func() time.Time
+	idFn     func() TaskID
 }
 
 func NewService(repo Repo, prod Producer) *Service {
 	return &Service{repo: repo, prod: prod, now: time.Now, idFn: NewTaskID}
 }
 
+func (s *Service) WithUpstreamKeys(keys UpstreamKeySelector) *Service {
+	s.keyStore = keys
+	return s
+}
+
 func (s *Service) CreateTask(ctx context.Context, req CreateRequest) (*Task, error) {
+	apiKeyID := req.APIKeyID
+	if apiKeyID == 0 && s.keyStore != nil {
+		key, err := s.keyStore.FirstEnabled(ctx)
+		if err != nil {
+			return nil, err
+		}
+		apiKeyID = key.ID
+	}
 	t := &Task{
 		ID:             s.idFn(),
-		APIKeyID:       req.APIKeyID,
+		APIKeyID:       apiKeyID,
 		Status:         StatusPending,
 		Type:           req.Type,
 		RequestPayload: req.RequestPayload,

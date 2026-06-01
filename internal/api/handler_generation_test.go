@@ -44,7 +44,6 @@ func TestGenerationHandler_OK(t *testing.T) {
 	svc := &stubService{out: &task.Task{ID: "img_x", Status: task.StatusPending}}
 	guard := &stubGuard{}
 	r := gin.New()
-	r.Use(injectAPIKey(7))
 	r.POST("/v1/images/generations", GenerationHandler(svc, guard))
 
 	body, _ := json.Marshal(map[string]any{
@@ -67,8 +66,8 @@ func TestGenerationHandler_OK(t *testing.T) {
 	if svc.gotReq.CallbackURL != "https://hook.example.com/cb" || svc.gotReq.CallbackSecret != "shh" {
 		t.Errorf("callback not propagated: %+v", svc.gotReq)
 	}
-	if svc.gotReq.APIKeyID != 7 {
-		t.Errorf("api key id not propagated: %+v", svc.gotReq)
+	if svc.gotReq.APIKeyID != 0 {
+		t.Errorf("api key id should not be required at request edge: %+v", svc.gotReq)
 	}
 	if svc.gotReq.Type != task.TypeGeneration {
 		t.Errorf("type wrong: %v", svc.gotReq.Type)

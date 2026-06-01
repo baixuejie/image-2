@@ -1,4 +1,48 @@
 services:
+  image2:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      IMAGE2_MYSQL_DSN: ${IMAGE2_MYSQL_DSN:-image2:image2pass@tcp(mysql:3306)/image2?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true}
+      IMAGE2_REDIS_ADDR: ${IMAGE2_REDIS_ADDR:-redis:6379}
+      IMAGE2_UPSTREAM_BASE_URL: ${IMAGE2_UPSTREAM_BASE_URL:-http://host.docker.internal:9000}
+      IMAGE2_UPSTREAM_CONCURRENCY_LIMIT: ${IMAGE2_UPSTREAM_CONCURRENCY_LIMIT:-32}
+      IMAGE2_SECRET_KEY: ${IMAGE2_SECRET_KEY:-}
+      IMAGE2_STORAGE_LOCAL_FILE_URL_PREFIX: ${IMAGE2_STORAGE_LOCAL_FILE_URL_PREFIX:-http://127.0.0.1:8080/v1/files}
+      IMAGE2_ADMIN_USERNAME: ${IMAGE2_ADMIN_USERNAME:-admin}
+      IMAGE2_ADMIN_PASSWORD: ${IMAGE2_ADMIN_PASSWORD:-admin123}
+      IMAGE2_ADMIN_SESSION_SECRET: ${IMAGE2_ADMIN_SESSION_SECRET:-}
+      IMAGE2_ADMIN_STATIC_DIR: ${IMAGE2_ADMIN_STATIC_DIR:-/app/web/admin/dist}
+    volumes:
+      - image2_data:/app/data
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    entrypoint: ["image2-migrate"]
+    command: ["-config", "configs/config.docker.yaml", "-migrations-dir", "migrations"]
+    environment:
+      IMAGE2_MYSQL_DSN: ${IMAGE2_MYSQL_DSN:-image2:image2pass@tcp(mysql:3306)/image2?parseTime=true&charset=utf8mb4&loc=UTC&multiStatements=true}
+    depends_on:
+      mysql:
+        condition: service_healthy
+
   mysql:
     image: mysql:8.0
     environment:
@@ -6,8 +50,6 @@ services:
       MYSQL_DATABASE: image2
       MYSQL_USER: image2
       MYSQL_PASSWORD: image2pass
-    ports:
-      - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
     command: --default-authentication-plugin=mysql_native_password --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
@@ -19,8 +61,6 @@ services:
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -30,5 +70,6 @@ services:
       retries: 20
 
 volumes:
+  image2_data:
   mysql_data:
   redis_data:
