@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/mail"
 	"os"
 	"path"
 	"strconv"
@@ -271,7 +272,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range users {
-		users[i].UpstreamKey = ""
+		redactUser(&users[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
@@ -279,6 +280,12 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name         string `json:"name"`
+		Username     string `json:"username"`
+		Email        string `json:"email"`
+		DisplayName  string `json:"display_name"`
+		Organization string `json:"organization"`
+		Phone        string `json:"phone"`
+		Remark       string `json:"remark"`
 		APIKey       string `json:"api_key"`
 		RateLimitRPM int    `json:"rate_limit_rpm"`
 		RateLimitRPS int    `json:"rate_limit_rps"`
@@ -288,8 +295,20 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Name = strings.TrimSpace(in.Name)
+	in.Username = strings.TrimSpace(in.Username)
+	in.Email = strings.TrimSpace(in.Email)
+	in.DisplayName = strings.TrimSpace(in.DisplayName)
+	in.Organization = strings.TrimSpace(in.Organization)
+	in.Phone = strings.TrimSpace(in.Phone)
+	in.Remark = strings.TrimSpace(in.Remark)
 	in.APIKey = strings.TrimSpace(in.APIKey)
-	if in.Name == "" || in.APIKey == "" || in.RateLimitRPM <= 0 || in.RateLimitRPS <= 0 {
+	if in.Username == "" {
+		in.Username = in.Name
+	}
+	if in.Name == "" {
+		in.Name = firstNonEmpty(in.DisplayName, in.Username)
+	}
+	if in.Username == "" || in.APIKey == "" || in.RateLimitRPM <= 0 || in.RateLimitRPS <= 0 || !validOptionalEmail(in.Email) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_user"})
 		return
 	}
@@ -297,6 +316,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	user, err := s.users.CreateAPIKey(r.Context(), mysqlrepo.CreateAPIKeyParams{
 		KeyHash:      hex.EncodeToString(sum[:]),
 		UpstreamKey:  in.APIKey,
+		Username:     in.Username,
+		Email:        in.Email,
+		DisplayName:  in.DisplayName,
+		Organization: in.Organization,
+		Phone:        in.Phone,
+		Remark:       in.Remark,
 		Name:         in.Name,
 		RateLimitRPM: in.RateLimitRPM,
 		RateLimitRPS: in.RateLimitRPS,
@@ -306,7 +331,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "create_user_failed"})
 		return
 	}
-	user.UpstreamKey = ""
+	redactUser(&user)
 	writeJSON(w, http.StatusCreated, map[string]any{"user": user})
 }
 
@@ -318,6 +343,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Name         string `json:"name"`
+		Username     string `json:"username"`
+		Email        string `json:"email"`
+		DisplayName  string `json:"display_name"`
+		Organization string `json:"organization"`
+		Phone        string `json:"phone"`
+		Remark       string `json:"remark"`
 		RateLimitRPM int    `json:"rate_limit_rpm"`
 		RateLimitRPS int    `json:"rate_limit_rps"`
 	}
@@ -325,7 +356,34 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
 		return
 	}
-	user, err := s.users.UpdateAPIKey(r.Context(), id, mysqlrepo.UpdateAPIKeyParams{Name: strings.TrimSpace(in.Name), RateLimitRPM: in.RateLimitRPM, RateLimitRPS: in.RateLimitRPS})
+	in.Name = strings.TrimSpace(in.Name)
+	in.Username = strings.TrimSpace(in.Username)
+	in.Email = strings.TrimSpace(in.Email)
+	in.DisplayName = strings.TrimSpace(in.DisplayName)
+	in.Organization = strings.TrimSpace(in.Organization)
+	in.Phone = strings.TrimSpace(in.Phone)
+	in.Remark = strings.TrimSpace(in.Remark)
+	if in.Username == "" {
+		in.Username = in.Name
+	}
+	if in.Name == "" {
+		in.Name = firstNonEmpty(in.DisplayName, in.Username)
+	}
+	if in.Username == "" || in.RateLimitRPM <= 0 || in.RateLimitRPS <= 0 || !validOptionalEmail(in.Email) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_user"})
+		return
+	}
+	user, err := s.users.UpdateAPIKey(r.Context(), id, mysqlrepo.UpdateAPIKeyParams{
+		Username:     in.Username,
+		Email:        in.Email,
+		DisplayName:  in.DisplayName,
+		Organization: in.Organization,
+		Phone:        in.Phone,
+		Remark:       in.Remark,
+		Name:         in.Name,
+		RateLimitRPM: in.RateLimitRPM,
+		RateLimitRPS: in.RateLimitRPS,
+	})
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, mysqlrepo.ErrAPIKeyNotFound) {
@@ -334,6 +392,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": "update_user_failed"})
 		return
 	}
+	redactUser(&user)
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -362,6 +421,7 @@ func (s *Server) handleUserState(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": "set_user_state_failed"})
 		return
 	}
+	redactUser(&user)
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -450,6 +510,27 @@ func userIDFromPath(rawPath, suffix string) (int64, error) {
 	}
 	trimmed = strings.Trim(trimmed, "/")
 	return strconv.ParseInt(trimmed, 10, 64)
+}
+
+func redactUser(user *mysqlrepo.APIKey) {
+	user.UpstreamKey = ""
+}
+
+func validOptionalEmail(email string) bool {
+	if email == "" {
+		return true
+	}
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

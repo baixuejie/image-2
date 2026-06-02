@@ -124,6 +124,12 @@ func TestCreateUserStoresHashNotPlaintext(t *testing.T) {
 	cookie := loginCookie(t, srv)
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/users", strings.NewReader(`{
 		"name":"dev",
+		"username":"alice",
+		"email":"alice@example.com",
+		"display_name":"Alice Chen",
+		"organization":"Example Inc",
+		"phone":"+86-13800000000",
+		"remark":"production image workload",
 		"api_key":"plain-key",
 		"rate_limit_rpm":600,
 		"rate_limit_rps":5
@@ -147,6 +153,65 @@ func TestCreateUserStoresHashNotPlaintext(t *testing.T) {
 	}
 	if store.created.UpstreamKey != "plain-key" {
 		t.Fatalf("stored upstream key = %q, want plaintext upstream key for worker", store.created.UpstreamKey)
+	}
+	if store.created.Username != "alice" || store.created.Email != "alice@example.com" || store.created.DisplayName != "Alice Chen" ||
+		store.created.Organization != "Example Inc" || store.created.Phone != "+86-13800000000" || store.created.Remark != "production image workload" {
+		t.Fatalf("created profile fields not stored: %+v", store.created)
+	}
+}
+
+func TestUpdateUserStoresProfileFields(t *testing.T) {
+	store := &fakeUserStore{}
+	srv := newTestServerWithStore(t, store, nil)
+	cookie := loginCookie(t, srv)
+	req := httptest.NewRequest(http.MethodPatch, "/admin/api/users/12", strings.NewReader(`{
+		"name":"display",
+		"username":"bob",
+		"email":"bob@example.com",
+		"display_name":"Bob Li",
+		"organization":"Ops",
+		"phone":"010-12345678",
+		"remark":"backup upstream key",
+		"rate_limit_rpm":1200,
+		"rate_limit_rps":10
+	}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 body=%s", w.Code, w.Body.String())
+	}
+	if store.updated.Username != "bob" || store.updated.Email != "bob@example.com" || store.updated.DisplayName != "Bob Li" ||
+		store.updated.Organization != "Ops" || store.updated.Phone != "010-12345678" || store.updated.Remark != "backup upstream key" {
+		t.Fatalf("updated profile fields not stored: %+v", store.updated)
+	}
+	if store.updated.RateLimitRPM != 1200 || store.updated.RateLimitRPS != 10 {
+		t.Fatalf("updated limits not stored: %+v", store.updated)
+	}
+}
+
+func TestCreateUserRejectsInvalidEmail(t *testing.T) {
+	srv := newTestServerWithStore(t, &fakeUserStore{}, nil)
+	cookie := loginCookie(t, srv)
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/users", strings.NewReader(`{
+		"name":"dev",
+		"username":"alice",
+		"email":"not-an-email",
+		"api_key":"plain-key",
+		"rate_limit_rpm":600,
+		"rate_limit_rps":5
+	}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -262,6 +327,12 @@ func (f *fakeUserStore) CreateAPIKey(_ context.Context, p mysqlrepo.CreateAPIKey
 	return mysqlrepo.APIKey{
 		ID:           1,
 		KeyHash:      p.KeyHash,
+		Username:     p.Username,
+		Email:        p.Email,
+		DisplayName:  p.DisplayName,
+		Organization: p.Organization,
+		Phone:        p.Phone,
+		Remark:       p.Remark,
 		Name:         p.Name,
 		RateLimitRPM: p.RateLimitRPM,
 		RateLimitRPS: p.RateLimitRPS,
@@ -272,7 +343,19 @@ func (f *fakeUserStore) CreateAPIKey(_ context.Context, p mysqlrepo.CreateAPIKey
 
 func (f *fakeUserStore) UpdateAPIKey(_ context.Context, id int64, p mysqlrepo.UpdateAPIKeyParams) (mysqlrepo.APIKey, error) {
 	f.updated = p
-	return mysqlrepo.APIKey{ID: id, Name: p.Name, RateLimitRPM: p.RateLimitRPM, RateLimitRPS: p.RateLimitRPS, Enabled: true}, nil
+	return mysqlrepo.APIKey{
+		ID:           id,
+		Username:     p.Username,
+		Email:        p.Email,
+		DisplayName:  p.DisplayName,
+		Organization: p.Organization,
+		Phone:        p.Phone,
+		Remark:       p.Remark,
+		Name:         p.Name,
+		RateLimitRPM: p.RateLimitRPM,
+		RateLimitRPS: p.RateLimitRPS,
+		Enabled:      true,
+	}, nil
 }
 
 func (f *fakeUserStore) SetAPIKeyEnabled(_ context.Context, id int64, enabled bool) (mysqlrepo.APIKey, error) {

@@ -393,6 +393,63 @@ select {
   padding: 14px;
 }
 
+.user-form {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(140px, 1fr)) 120px 100px 100px auto;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 16px;
+  border: 1px solid #d8dee6;
+  border-radius: 8px;
+  padding: 14px;
+  background: #fff;
+}
+
+.user-form.compact {
+  grid-template-columns: repeat(5, minmax(140px, 1fr)) 100px 100px auto auto;
+  margin-bottom: 0;
+  border: 0;
+  padding: 0;
+}
+
+.user-form .wide {
+  grid-column: span 3;
+}
+
+.cell-title {
+  font-weight: 700;
+}
+
+.cell-sub {
+  margin-top: 4px;
+  color: #667085;
+  font-size: 12px;
+}
+
+.remark-cell {
+  max-width: 220px;
+  color: #475467;
+  line-height: 1.45;
+}
+
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.edit-row td {
+  background: #f7f9fb;
+}
+
+.panel-error {
+  margin: 0 0 16px;
+  border: 1px solid #f4c7c3;
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: #fff5f4;
+}
+
 table {
   width: 100%;
   border-collapse: separate;
@@ -477,8 +534,14 @@ tr:last-child td {
 
   .guide-grid,
   .guide-layout,
-  .toolbar {
+  .toolbar,
+  .user-form,
+  .user-form.compact {
     grid-template-columns: 1fr;
+  }
+
+  .user-form .wide {
+    grid-column: auto;
   }
 
   .guide-toc {

@@ -1,7 +1,7 @@
 import React, { FormEvent, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BookOpen, KeyRound, LogOut, RefreshCw, ScrollText, Settings, ShieldCheck, UserPlus } from 'lucide-react';
-import { api, ApiUser, Guide, LogEntry, RuntimeSettings } from './api';
+import { api, ApiUser, Guide, LogEntry, RuntimeSettings, UserProfilePayload } from './api';
 import './styles.css';
 
 type View = 'guide' | 'login' | 'users' | 'logs' | 'settings';
@@ -226,11 +226,22 @@ function LoginPage({ onLogin }: { onLogin: () => void }) {
 
 function UsersPage() {
   const [users, setUsers] = useState<ApiUser[]>([]);
-  const [name, setName] = useState('');
+  const [form, setForm] = useState<UserProfilePayload>({
+    name: '',
+    username: '',
+    email: '',
+    display_name: '',
+    organization: '',
+    phone: '',
+    remark: '',
+    rate_limit_rpm: 600,
+    rate_limit_rps: 5,
+  });
   const [apiKey, setApiKey] = useState('');
-  const [rpm, setRpm] = useState(600);
-  const [rps, setRps] = useState(5);
+  const [editingID, setEditingID] = useState<number | null>(null);
+  const [editForm, setEditForm] = useState<UserProfilePayload | null>(null);
   const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
 
   async function load() {
     const res = await api.users();
@@ -244,11 +255,39 @@ function UsersPage() {
   async function create(e: FormEvent) {
     e.preventDefault();
     setMessage('');
-    await api.createUser({ name, api_key: apiKey, rate_limit_rpm: rpm, rate_limit_rps: rps });
-    setMessage('\u4e0a\u6e38 API Key \u5df2\u6dfb\u52a0\uff0c\u7cfb\u7edf\u4e0d\u4f1a\u5728\u5217\u8868\u4e2d\u56de\u663e\u660e\u6587\u3002');
-    setName('');
-    setApiKey('');
-    await load();
+    setError('');
+    try {
+      await api.createUser({ ...form, api_key: apiKey });
+      setMessage('\u4e0a\u6e38 API Key \u5df2\u6dfb\u52a0\uff0c\u7cfb\u7edf\u4e0d\u4f1a\u5728\u5217\u8868\u4e2d\u56de\u663e\u660e\u6587\u3002');
+      setForm(emptyUserForm());
+      setApiKey('');
+      await load();
+    } catch {
+      setError('\u65b0\u589e\u7528\u6237\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7528\u6237\u540d\u3001\u90ae\u7bb1\u548c\u4e0a\u6e38 API Key\u3002');
+    }
+  }
+
+  function startEdit(user: ApiUser) {
+    setMessage('');
+    setError('');
+    setEditingID(user.ID);
+    setEditForm(userToPayload(user));
+  }
+
+  async function submitEdit(e: FormEvent) {
+    e.preventDefault();
+    if (editingID == null || editForm == null) return;
+    setMessage('');
+    setError('');
+    try {
+      await api.updateUser(editingID, editForm);
+      setMessage('\u7528\u6237\u4fe1\u606f\u5df2\u4fdd\u5b58\u3002');
+      setEditingID(null);
+      setEditForm(null);
+      await load();
+    } catch {
+      setError('\u4fdd\u5b58\u7528\u6237\u4fe1\u606f\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7528\u6237\u540d\u3001\u90ae\u7bb1\u548c\u9650\u6d41\u6570\u503c\u3002');
+    }
   }
 
   return (
@@ -262,10 +301,26 @@ function UsersPage() {
           <RefreshCw size={17} /> {'\u5237\u65b0'}
         </button>
       </div>
-      <form className="toolbar" onSubmit={create}>
+      <form className="user-form" onSubmit={create}>
         <label>
-          {'\u540d\u79f0'}
-          <input value={name} onChange={(e) => setName(e.target.value)} required />
+          {'\u7528\u6237\u540d'}
+          <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} required />
+        </label>
+        <label>
+          {'\u90ae\u7bb1'}
+          <input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+        </label>
+        <label>
+          {'\u663e\u793a\u540d\u79f0'}
+          <input value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value, name: e.target.value || form.username })} />
+        </label>
+        <label>
+          {'\u7ec4\u7ec7'}
+          <input value={form.organization} onChange={(e) => setForm({ ...form, organization: e.target.value })} />
+        </label>
+        <label>
+          {'\u7535\u8bdd'}
+          <input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
         </label>
         <label>
           {'\u4e0a\u6e38 API Key'}
@@ -273,25 +328,32 @@ function UsersPage() {
         </label>
         <label>
           RPM
-          <input type="number" min="1" value={rpm} onChange={(e) => setRpm(Number(e.target.value))} />
+          <input type="number" min="1" value={form.rate_limit_rpm} onChange={(e) => setForm({ ...form, rate_limit_rpm: Number(e.target.value) })} />
         </label>
         <label>
           RPS
-          <input type="number" min="1" value={rps} onChange={(e) => setRps(Number(e.target.value))} />
+          <input type="number" min="1" value={form.rate_limit_rps} onChange={(e) => setForm({ ...form, rate_limit_rps: Number(e.target.value) })} />
+        </label>
+        <label className="wide">
+          {'\u5907\u6ce8'}
+          <input value={form.remark} onChange={(e) => setForm({ ...form, remark: e.target.value })} />
         </label>
         <button className="primary" type="submit">
           <UserPlus size={17} /> {'\u65b0\u589e'}
         </button>
       </form>
       {message && <div className="notice">{message}</div>}
+      {error && <div className="error panel-error">{error}</div>}
       <table>
         <thead>
           <tr>
             <th>ID</th>
-            <th>{'\u540d\u79f0'}</th>
+            <th>{'\u7528\u6237'}</th>
+            <th>{'\u8054\u7cfb'}</th>
+            <th>{'\u7ec4\u7ec7'}</th>
+            <th>{'\u5907\u6ce8'}</th>
             <th>Key Hash</th>
-            <th>RPM</th>
-            <th>RPS</th>
+            <th>{'\u9650\u6d41'}</th>
             <th>{'\u72b6\u6001'}</th>
             <th>{'\u521b\u5efa\u65f6\u95f4'}</th>
             <th>{'\u64cd\u4f5c'}</th>
@@ -299,25 +361,108 @@ function UsersPage() {
         </thead>
         <tbody>
           {users.map((user) => (
-            <tr key={user.ID}>
-              <td>{user.ID}</td>
-              <td>{user.Name}</td>
-              <td className="mono">{user.KeyHash.slice(0, 16)}...</td>
-              <td>{user.RateLimitRPM}</td>
-              <td>{user.RateLimitRPS}</td>
-              <td><span className={user.Enabled ? 'badge good' : 'badge'}>{user.Enabled ? '\u542f\u7528' : '\u505c\u7528'}</span></td>
-              <td>{formatTime(user.CreatedAt)}</td>
-              <td>
-                <button onClick={async () => { await api.setUserEnabled(user.ID, !user.Enabled); await load(); }}>
-                  {user.Enabled ? '\u505c\u7528' : '\u542f\u7528'}
-                </button>
-              </td>
-            </tr>
+            <React.Fragment key={user.ID}>
+              <tr>
+                <td>{user.ID}</td>
+                <td>
+                  <div className="cell-title">{user.Username || user.Name}</div>
+                  <div className="cell-sub">{user.DisplayName || user.Name}</div>
+                </td>
+                <td>
+                  <div>{user.Email || '-'}</div>
+                  <div className="cell-sub">{user.Phone || '-'}</div>
+                </td>
+                <td>{user.Organization || '-'}</td>
+                <td className="remark-cell">{user.Remark || '-'}</td>
+                <td className="mono">{user.KeyHash.slice(0, 16)}...</td>
+                <td>{user.RateLimitRPM}/{user.RateLimitRPS}</td>
+                <td><span className={user.Enabled ? 'badge good' : 'badge'}>{user.Enabled ? '\u542f\u7528' : '\u505c\u7528'}</span></td>
+                <td>{formatTime(user.CreatedAt)}</td>
+                <td>
+                  <div className="action-row">
+                    <button onClick={() => startEdit(user)}>{'\u7f16\u8f91'}</button>
+                    <button onClick={async () => { await api.setUserEnabled(user.ID, !user.Enabled); await load(); }}>
+                      {user.Enabled ? '\u505c\u7528' : '\u542f\u7528'}
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              {editingID === user.ID && editForm && (
+                <tr className="edit-row">
+                  <td colSpan={10}>
+                    <form className="user-form compact" onSubmit={submitEdit}>
+                      <label>
+                        {'\u7528\u6237\u540d'}
+                        <input value={editForm.username} onChange={(e) => setEditForm({ ...editForm, username: e.target.value })} required />
+                      </label>
+                      <label>
+                        {'\u90ae\u7bb1'}
+                        <input type="email" value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} />
+                      </label>
+                      <label>
+                        {'\u663e\u793a\u540d\u79f0'}
+                        <input value={editForm.display_name} onChange={(e) => setEditForm({ ...editForm, display_name: e.target.value, name: e.target.value || editForm.username })} />
+                      </label>
+                      <label>
+                        {'\u7ec4\u7ec7'}
+                        <input value={editForm.organization} onChange={(e) => setEditForm({ ...editForm, organization: e.target.value })} />
+                      </label>
+                      <label>
+                        {'\u7535\u8bdd'}
+                        <input value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
+                      </label>
+                      <label>
+                        RPM
+                        <input type="number" min="1" value={editForm.rate_limit_rpm} onChange={(e) => setEditForm({ ...editForm, rate_limit_rpm: Number(e.target.value) })} />
+                      </label>
+                      <label>
+                        RPS
+                        <input type="number" min="1" value={editForm.rate_limit_rps} onChange={(e) => setEditForm({ ...editForm, rate_limit_rps: Number(e.target.value) })} />
+                      </label>
+                      <label className="wide">
+                        {'\u5907\u6ce8'}
+                        <input value={editForm.remark} onChange={(e) => setEditForm({ ...editForm, remark: e.target.value })} />
+                      </label>
+                      <button className="primary" type="submit">{'\u4fdd\u5b58'}</button>
+                      <button type="button" onClick={() => { setEditingID(null); setEditForm(null); }}>{'\u53d6\u6d88'}</button>
+                    </form>
+                  </td>
+                </tr>
+              )}
+            </React.Fragment>
           ))}
         </tbody>
       </table>
     </section>
   );
+}
+
+function emptyUserForm(): UserProfilePayload {
+  return {
+    name: '',
+    username: '',
+    email: '',
+    display_name: '',
+    organization: '',
+    phone: '',
+    remark: '',
+    rate_limit_rpm: 600,
+    rate_limit_rps: 5,
+  };
+}
+
+function userToPayload(user: ApiUser): UserProfilePayload {
+  return {
+    name: user.Name || user.DisplayName || user.Username,
+    username: user.Username || user.Name,
+    email: user.Email || '',
+    display_name: user.DisplayName || user.Name || '',
+    organization: user.Organization || '',
+    phone: user.Phone || '',
+    remark: user.Remark || '',
+    rate_limit_rpm: user.RateLimitRPM,
+    rate_limit_rps: user.RateLimitRPS,
+  };
 }
 
 function LogsPage() {

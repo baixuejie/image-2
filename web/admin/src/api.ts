@@ -36,11 +36,30 @@ export type Guide = {
 export type ApiUser = {
   ID: number;
   KeyHash: string;
+  Username: string;
+  Email: string;
+  DisplayName: string;
+  Organization: string;
+  Phone: string;
+  Remark: string;
   Name: string;
   RateLimitRPM: number;
   RateLimitRPS: number;
   Enabled: boolean;
   CreatedAt: string;
+  UpdatedAt?: string | null;
+};
+
+export type UserProfilePayload = {
+  name: string;
+  username: string;
+  email: string;
+  display_name: string;
+  organization: string;
+  phone: string;
+  remark: string;
+  rate_limit_rpm: number;
+  rate_limit_rps: number;
 };
 
 export type LogEntry = {
@@ -82,12 +101,12 @@ export const api = {
     }),
   logout: () => request<Session>('/admin/api/logout', { method: 'POST' }),
   users: () => request<{ users: ApiUser[] }>('/admin/api/users'),
-  createUser: (payload: { name: string; api_key: string; rate_limit_rpm: number; rate_limit_rps: number }) =>
+  createUser: (payload: UserProfilePayload & { api_key: string }) =>
     request<{ user: ApiUser }>('/admin/api/users', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateUser: (id: number, payload: { name: string; rate_limit_rpm: number; rate_limit_rps: number }) =>
+  updateUser: (id: number, payload: UserProfilePayload) =>
     request<{ user: ApiUser }>(`/admin/api/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
